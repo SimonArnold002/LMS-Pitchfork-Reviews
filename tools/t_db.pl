@@ -271,10 +271,10 @@ CHILD
 
     # Prefix retirement — how a version bump drops a whole family without touching lists.
     $NS->can('kvSet')->("pfr:stream:12:x$_", $_, 3600) for 1 .. 3;
-    $NS->can('kvSet')->('pfr:year:latest:4', 2025, 3600);
+    $NS->can('kvSet')->('pfr:year:latest:5', 2025, 3600);
     my $n = $NS->can('kvForgetPrefix')->('pfr:stream:12:');
     is('kvForgetPrefix drops exactly that family', $n, 3);
-    is('...and leaves everything else alone', $NS->can('kvGet')->('pfr:year:latest:4'), 2025);
+    is('...and leaves everything else alone', $NS->can('kvGet')->('pfr:year:latest:5'), 2025);
 
     # The lists and the kv rows are separate storage: retiring one must not touch the
     # other. This is the property 0.9.8 wanted when it argued for keeping the layers

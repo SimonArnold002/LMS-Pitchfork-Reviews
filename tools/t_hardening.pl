@@ -151,8 +151,23 @@ BEGIN {
         # %PENDING slot claimed moments earlier (see t_hardening section 6b).
         die "synthetic transport failure\n" if $DIE_ON_GET && $DIE_ON_GET--;
         push @GETS, $url;
-        return $self->{ok}->(bless { c => $ROUTES{$url} }, 'T::Resp') if defined $ROUTES{$url};
+        my $c = _content($url);
+        return $self->{ok}->(bless { c => $c }, 'T::Resp') if defined $c;
         $self->{err}->($self, '404 Not Found');
+    }
+    # 1.0.13: a year-end list's address comes from its year's December sitemap. Unless a
+    # test routes that sitemap itself, it is answered from the year pages the test HAS
+    # routed, so a test about coalescing, storage or markers keeps its premise.
+    # $NO_AUTOMAP turns that off for the tests that need the sitemap to be missing.
+    our $NO_AUTOMAP;
+    sub _content {
+        my ($url) = @_;
+        return $ROUTES{$url} if defined $ROUTES{$url};
+        return undef if $NO_AUTOMAP;
+        my ($y) = $url =~ m{^https://pitchfork\.com/sitemap-(\d{4})-12\.xml$} or return undef;
+        my @locs = grep { m{/(?:\d+-)?(?:the-50-)?best-albums-(?:of-)?\Q$y\E/?$} } sort keys %ROUTES;
+        return undef unless @locs;
+        return '<urlset>' . join('', map { "<url><loc>$_</loc></url>" } @locs) . '</urlset>';
     }
     package T::Resp; sub content { $_[0]{c} }
 
@@ -303,9 +318,9 @@ print "\n== 2. a failed sweep is cached, so it is not repeated ==\n";
     # storm, but only this one stops getLatestYear re-walking the whole probe loop, and
     # only this one makes "nothing is published" a stable answer the shelf can rely on.
     ok('the completed sweep is recorded as a negative',
-        defined $Plugins::PitchforkReviews::DB::KV{'pfr:year:latest:4'});
+        defined $Plugins::PitchforkReviews::DB::KV{Plugins::PitchforkReviews::API::LATEST_KEY()});
     ok('the negative is held briefly, not for the 30d success TTL',
-        (kvTtlFor('pfr:year:latest:4') // 0) == Plugins::PitchforkReviews::API::LATEST_MISS_TTL());
+        (kvTtlFor(Plugins::PitchforkReviews::API::LATEST_KEY()) // 0) == Plugins::PitchforkReviews::API::LATEST_MISS_TTL());
 
     # The sentinel must never surface as a year to a caller.
     is('cachedLatestYear reports "not known", never the 0 sentinel',
@@ -594,7 +609,7 @@ print "\n== 6. a die in a fetch callback must not strand the coalescing slot ==\
 #
 # 0.8.9 wrapped everything from the HTTP RESPONSE to $done. But the slot is claimed
 # inside _shareFetch and the request is issued by the CALLER afterwards, so the lines
-# between were still bare: _yearUrls, ->new, ->get. A synchronous throw in any of them
+# between were still bare: (then _yearUrls; since 1.0.13 the sitemap read), ->new, ->get. A synchronous throw in any of them
 # strands the key exactly as a parse fault used to, just earlier — and permanently,
 # because nothing else ever deletes the slot.
 #
@@ -629,7 +644,7 @@ print "\n== 6. a die in a fetch callback must not strand the coalescing slot ==\
 }
 
 # The year path claims its slot the same way, and has MORE unguarded lines before the
-# request (_yearUrls builds the candidate slugs inside the guarded region).
+# request (since 1.0.13 the first is the December sitemap read, issued inside the guarded region).
 {
     Slim::Utils::Cache::reset(); Plugins::PitchforkReviews::DB::kvReset(); httpReset();
     my $url = 'https://pitchfork.com/features/lists-and-guides/best-albums-2019/';

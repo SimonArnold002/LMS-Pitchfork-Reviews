@@ -654,7 +654,7 @@ sub _viewYear {
         # AND REPAIR THE PREF, so `year_last` always names the year every surface is
         # actually showing. Leaving it stale kept a value nothing could ever open —
         # which the warm then treated as a year worth pre-resolving, re-running the
-        # full candidate-slug sweep (two ~1.7MB article fetches) on every tick.
+        # year's lookup (since 1.0.13 a sitemap read, then up to two ~1.7MB pages) on every tick.
         $prefs->set('year_last', $latest);
         return $cb->($latest);
     });
@@ -1109,7 +1109,8 @@ sub warmCache {
     # ONLY THE THREE FEEDS GATE THE RESOLVE PHASE — the year does NOT, and that
     # asymmetry was found by the yield test rather than reasoned out in advance. The
     # year is the one fetch that is not a single GET: `_viewYear` probes for the newest
-    # published list (several candidate slugs on a cold server) and only then asks for
+    # published list (on a cold server a sitemap read plus a page per year probed, 1.0.13)
+    # and only then asks for
     # the list itself. Gating on all four made the three sections a user opens first
     # wait behind the slowest, least-urgent one. It is also the LAST stage, so waiting
     # for it up front buys nothing at all.
@@ -1259,8 +1260,9 @@ sub warmCache {
         # and a browse landing mid-warm ran its own searches on top.
         # Stretching the warm from seconds to a five-minute prefetch
         # turned that overlap from a rarity into the normal case.
-        # ISSUED FIRST, COLLECTED LAST. Two chained requests, unlike the other three —
-        # identify the year, then ask for its list — so it gets the head start, and it
+        # ISSUED FIRST, COLLECTED LAST. Chained requests, unlike the other three —
+        # identify the year, then ask for its list, each a sitemap read then the page
+        # (1.0.13) — so it gets the head start, and it
         # is picked up by $yearStep after the feeds rather than gating them.
         _viewYear(sub {
             $year = shift;
