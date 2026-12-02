@@ -72,8 +72,6 @@ BEGIN {
     }
     sub listAge    { exists $LISTS{$_[0]} ? ($AGE{$_[0]} // 0) : undef }
     sub forget     { delete $LISTS{$_[0]}; delete $AGE{$_[0]}; delete $VER{$_[0]}; 1 }
-    sub forgetAll  { %LISTS = (); %AGE = (); %VER = (); 1 }
-    sub storedKeys { sort keys %LISTS }
     sub reset_db   { %LISTS = (); %AGE = (); %VER = ();  kvReset(); }
     # KV SIDE (0.9.11) — the resolve cache, the newest-year answer and the negative
     # markers all live here now, not in Slim::Utils::Cache. A REAL in-memory store:
@@ -159,17 +157,39 @@ BEGIN {
     # starts and the moment it answers — with an instant reply there is no window to
     # test, and the test would pass against code that never coalesced at all.
     package Slim::Networking::SimpleAsyncHTTP;
-    our (%ROUTES, @GETS, $DEFER, @PENDING);
+    our (%ROUTES, @GETS, $DEFER, @PENDING, $DEFER_SITEMAPS, $DIE_ON_URL);
     sub new { my ($c, $ok, $err) = @_; bless { ok => $ok, err => $err }, $c }
     sub get {
         my ($self, $url) = @_;
+        # A SYNCHRONOUS transport throw for one chosen address (review of 1.0.14): the shape that
+        # strands a %PENDING slot when the request is issued from inside another response (1.0.15).
+        die "synthetic transport failure\n" if defined $DIE_ON_URL && $url eq $DIE_ON_URL;
         push @GETS, $url;
-        return push(@PENDING, { self => $self, url => $url }) if $DEFER;
+        # A sitemap read is answered at once even under DEFER (1.0.13), so the year PAGE
+        # stays the request in flight that the coalescing tests hold open. $DEFER_SITEMAPS
+        # holds the sitemap too, for the test that coalesces across it (section 24).
+        return push(@PENDING, { self => $self, url => $url })
+            if $DEFER && ($DEFER_SITEMAPS || $url !~ m{/sitemap-\d{4}-12\.xml$});
         _answer($self, $url);
+    }
+    # 1.0.13: a year-end list's address comes from its year's December sitemap. Unless a
+    # test routes that sitemap itself, it is answered from the year pages the test HAS
+    # routed, so a test about coalescing, storage or markers keeps its premise.
+    # $NO_AUTOMAP turns that off for the tests that need the sitemap to be missing.
+    our $NO_AUTOMAP;
+    sub _content {
+        my ($url) = @_;
+        return $ROUTES{$url} if defined $ROUTES{$url};
+        return undef if $NO_AUTOMAP;
+        my ($y) = $url =~ m{^https://pitchfork\.com/sitemap-(\d{4})-12\.xml$} or return undef;
+        my @locs = grep { m{/(?:\d+-)?(?:the-50-)?best-albums-(?:of-)?\Q$y\E/?$} } sort keys %ROUTES;
+        return undef unless @locs;
+        return '<urlset>' . join('', map { "<url><loc>$_</loc></url>" } @locs) . '</urlset>';
     }
     sub _answer {
         my ($self, $url) = @_;
-        return $self->{ok}->(bless { c => $ROUTES{$url} }, 'T::Resp') if defined $ROUTES{$url};
+        my $c = _content($url);
+        return $self->{ok}->(bless { c => $c }, 'T::Resp') if defined $c;
         $self->{err}->($self, '404 Not Found');
     }
     sub flush { my @q = @PENDING; @PENDING = (); _answer($_->{self}, $_->{url}) for @q; }
@@ -217,6 +237,9 @@ sub reset_all {
     @Slim::Networking::SimpleAsyncHTTP::GETS   = ();
     @Slim::Networking::SimpleAsyncHTTP::PENDING = ();
     $Slim::Networking::SimpleAsyncHTTP::DEFER  = 0;
+    $Slim::Networking::SimpleAsyncHTTP::NO_AUTOMAP = 0;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 0;
+    $Slim::Networking::SimpleAsyncHTTP::DIE_ON_URL = undef;
 }
 sub gets { scalar @Slim::Networking::SimpleAsyncHTTP::GETS }
 
@@ -700,7 +723,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
           . ';</script>';
         $T::Prefs::P{year_promoted} = 2025;
         $T::Prefs::P{year_last}     = 2025;
-        Plugins::PitchforkReviews::DB::kvSet('pfr:year:latest:4', 2025);
+        Plugins::PitchforkReviews::DB::kvSet(Plugins::PitchforkReviews::API::LATEST_KEY(), 2025);
     };
 
     # Every search stays in flight, so "started" IS "still outstanding".
@@ -738,9 +761,10 @@ $T::Prefs::P{svc_priority_deezer} = 3;
         # capturing the GET count at the moment the FIRST search goes out. All four
         # lists must already be in by then. `$started` above is what now carries the
         # "stages do not overlap" half.
+        # 5 since 1.0.13: the three feeds, the year's December sitemap and its list page.
         is('every list is fetched before the first search is issued',
-            $getsAtFirstSearch, 4);
-        is('...and no fetch is triggered by a stage starting', gets(), 4);
+            $getsAtFirstSearch, 5);
+        is('...and no fetch is triggered by a stage starting', gets(), 5);
     }
 
     # ...and the chain still completes, in order, once searches answer.
@@ -758,13 +782,17 @@ $T::Prefs::P{svc_priority_deezer} = 3;
         Plugins::PitchforkReviews::Browse::warmCache(bless {}, 'T::Client');
 
         # FETCH ORDER AND STAGE ORDER ARE NO LONGER THE SAME THING (0.9.18), so they are
-        # asserted separately. The year is issued FIRST — it is two chained requests
-        # (identify the year, then ask for its list) and it gates the LAST stage, so it
-        # gets the head start and must never be the reason the three feeds wait.
+        # asserted separately. The year is issued FIRST — it is chained requests
+        # (identify the year: its December sitemap, then its list page; 1.0.13) and it
+        # gates the LAST stage, so it gets the head start and must never be the reason
+        # the three feeds wait.
         my @g = @Slim::Networking::SimpleAsyncHTTP::GETS;
-        is('the year probe is issued first, while nothing else is running', $g[0], $YEAR);
+        my ($yy) = $YEAR =~ /(\d{4})/;
+        is('the year probe is issued first, while nothing else is running', $g[0],
+            sprintf(Plugins::PitchforkReviews::API::YEAR_SITEMAP(), $yy));
+        is('...its list page straight after', $g[1], $YEAR);
         is('...then the three feeds, which are what gate the resolve phase',
-            join('|', @g[1 .. 3]), join('|', $LIST, $BNM, $HSA));
+            join('|', @g[2 .. 4]), join('|', $LIST, $BNM, $HSA));
 
         # ...and RESOLVING still goes feeds-first, year last. That ordering is the
         # user-facing half — the three sections a user opens are populated before the
@@ -786,7 +814,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
         # Qobuz traffic AFTER the plugin already had everything a user opens, and
         # every browse landing in that window fought it for the same API.
         is('the main warm chain stops once the plugin looks populated — nothing else',
-            scalar(@g), 4);
+            scalar(@g), 5);                  # 3 feeds + the year's sitemap + its page (1.0.13)
         ok("...and concurrency stayed inside BUILD_CONCURRENCY ($peak)",
            $peak <= Plugins::PitchforkReviews::Browse::BUILD_CONCURRENCY());
     }
@@ -1063,7 +1091,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
        $ypeak <= Plugins::PitchforkReviews::Browse::WARM_CONCURRENCY());
 
     # Only the ONE uncached article is fetched; the nine cached years cost nothing.
-    is('a cached year costs no page fetch (3 listings + the one uncached year)', gets(), 4);
+    is('a cached year costs no page fetch (3 listings + the one uncached year + its sitemap)', gets(), 5);
 
     # --- THE "STILL LOADING" LABEL. Three states, and the last two are the ones that
     # would otherwise never clear: with no streaming service nothing can EVER resolve,
@@ -1547,7 +1575,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     $DB->can('kvReset')->();
     $DB->can('kvSet')->($B->STREAM_KEY_PREFIX() . "11:qobuz:album $_", { items => [] })
         for 1 .. 5;
-    $DB->can('kvSet')->('pfr:year:latest:4', 2025);
+    $DB->can('kvSet')->(Plugins::PitchforkReviews::API::LATEST_KEY(), 2025);
     $DB->can('kvSet')->('pfr:streamkeyver', 11);
 
     # THROUGH markStartupComplete, not by calling the sub directly: the defect being
@@ -1557,7 +1585,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     ok('a version bump drops every row of the old family',
        !grep { index($_, $B->STREAM_KEY_PREFIX()) == 0 } keys %Plugins::PitchforkReviews::DB::KV);
     is('...and leaves unrelated keys alone',
-        $DB->can('kvGet')->('pfr:year:latest:4'), 2025);
+        $DB->can('kvGet')->(Plugins::PitchforkReviews::API::LATEST_KEY()), 2025);
     is('...and records the new version',
         $DB->can('kvGet')->('pfr:streamkeyver'), $B->STREAM_KEY_VERSION());
 
@@ -2408,6 +2436,48 @@ $T::Prefs::P{svc_priority_deezer} = 3;
         is('...and the exact one is promoted to lead the side', $m[0]{name}, 'EP2');
     }
 
+    # A SIDE THAT ALREADY LEADS WITH A FOLDED-EXACT MATCH KEEPS IT (code review of 1.0.8).
+    # Side 'Foo': the service lists the 1-track single "Foo" first and the 5-track "Foo EP"
+    # second. `_rowPick` puts the EP first (folded-exact, not single-sized). The strict test
+    # reads "Foo EP" as loose (`_norm` keeps the "ep"), so the old promotion moved the single
+    # back to the front and the side's row played it. Before the fix: 'Foo'.
+    {
+        @QUERIES = ();
+        Slim::Utils::Cache::reset(); Plugins::PitchforkReviews::DB::kvReset();
+        %SCRIPT = (); %BY_ALBUM = (
+            Qobuz => {
+                'foo' => [ { %{ $side->('Foo', 71) },    _size => 'single' },
+                           { %{ $side->('Foo EP', 72) }, _size => 'ep' } ],
+                'bar' => [ $side->('Bar', 73) ],
+            },
+        );
+        my $got;
+        $B->can('_findPlayableReview')->(undef, sub { $got = $_[0] }, 'Some Band', 'Foo/Bar');
+        my @m = grep { $_->{_svc} } @{ $got->{items} };
+        is('a folded-exact lead keeps the side (the EP, not the same-titled single)',
+            $m[0]{name}, 'Foo EP');
+        is('...the other side still follows it', $m[1]{name}, 'Bar');
+        ok('...and the single is still offered behind it', scalar(grep { $_->{name} eq 'Foo' } @m));
+    }
+
+    # CONTROL: the gate is unchanged. A side whose ONLY candidate is the folded-exact
+    # "Foo EP" has nothing strict-exact, so it is dropped as before (0.9.21's rule).
+    {
+        @QUERIES = ();
+        Slim::Utils::Cache::reset(); Plugins::PitchforkReviews::DB::kvReset();
+        %SCRIPT = (); %BY_ALBUM = (
+            Qobuz => {
+                'foo' => [ { %{ $side->('Foo EP', 74) }, _size => 'ep' } ],
+                'bar' => [ $side->('Bar', 75) ],
+            },
+        );
+        my $got;
+        $B->can('_findPlayableReview')->(undef, sub { $got = $_[0] }, 'Some Band', 'Foo/Bar');
+        my @m = grep { $_->{_svc} } @{ $got->{items} };
+        is('CONTROL: a side with no strict-exact candidate is still dropped', scalar(@m), 1);
+        is('...leaving only the other side', $m[0]{name}, 'Bar');
+    }
+
     # A SERVICE THAT GAVE NO TITLE DROPS THE SIDE. All three adapters stash `_svctitle`
     # today, so this is unreachable in production — but the rule has to decide something,
     # and "no evidence" must fall on the safe side rather than be read as agreement.
@@ -2725,7 +2795,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     my $res = $tap->(2019);
     is('the newest year is downloaded ONCE per tap', $fetchesOf->(2019), 1);
     is('...and the probe still ran, so the row keeps its second job',
-        Plugins::PitchforkReviews::DB::kvGet('pfr:year:latest:4'), 2019);
+        Plugins::PitchforkReviews::DB::kvGet(Plugins::PitchforkReviews::API::LATEST_KEY()), 2019);
     is('...and the re-parse landed, so the read is fresh', dbGet('year:2019')->[0]{artist}, 'New 1');
     is('...and the row answers empty so Material re-walks the view', scalar @{ $res->{items} }, 0);
     is('...with nextWindow refresh', $res->{nextWindow}, 'refresh');
@@ -2741,7 +2811,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     ok('Refresh on a CLOSED year still re-pulls it', $fetchesOf->(2019) >= 1);
     is('...past the permanently stored copy', dbGet('year:2019')->[0]{artist}, 'Repulled 1');
     is('...and the probe answered with the newer year, not the one being refreshed',
-        Plugins::PitchforkReviews::DB::kvGet('pfr:year:latest:4'), 2025);
+        Plugins::PitchforkReviews::DB::kvGet(Plugins::PitchforkReviews::API::LATEST_KEY()), 2025);
 }
 
 # ===========================================================================
@@ -3020,7 +3090,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     is('the year being refreshed is re-pulled exactly once', $fetchesOf->(2019), 1);
     is('...past its permanently stored copy', dbGet('year:2019')->[0]{artist}, 'Repulled 1');
     is('...and the probe still ran, so the row keeps its second job',
-        Plugins::PitchforkReviews::DB::kvGet('pfr:year:latest:4'), $top);
+        Plugins::PitchforkReviews::DB::kvGet(Plugins::PitchforkReviews::API::LATEST_KEY()), $top);
 
     # --- THE NEWEST YEAR ITSELF. Still exactly one download — the property 0.9.24 fixed,
     # and the one the `$probed` shortcut would hand back the moment the probe stops
@@ -3055,7 +3125,7 @@ $T::Prefs::P{svc_priority_deezer} = 3;
 
     $tap->(2019);
     is('a year-miss marker cannot silence the manual re-probe',
-        Plugins::PitchforkReviews::DB::kvGet('pfr:year:latest:4'), $top);
+        Plugins::PitchforkReviews::DB::kvGet(Plugins::PitchforkReviews::API::LATEST_KEY()), $top);
     is('...so a newly published list is discovered on the tap', $fetchesOf->($top), 1);
     is('...and the year being refreshed is still re-pulled', $fetchesOf->(2019), 1);
 
@@ -3104,13 +3174,15 @@ $T::Prefs::P{svc_priority_deezer} = 3;
     # fetch below is never flushed until the assertions are done, which is exactly what a
     # stranded %PENDING slot looks like from the probe's side.
     reset_all();
+    # Routed BEFORE the first call since 1.0.13: the address comes from the sitemap, and
+    # the sitemap names only a page that exists, so without it no page fetch is ever held.
+    $Slim::Networking::SimpleAsyncHTTP::ROUTES{ $slug->($top) } = yearFixture($top, 'Landed');
     $Slim::Networking::SimpleAsyncHTTP::DEFER = 1;
     my @ordinary;
     Plugins::PitchforkReviews::API::getYearList($top, sub { push @ordinary, $_[0] });
     is('an ordinary caller claims the slot and its fetch is in flight', $fetchesOf->($top), 1);
 
     $Slim::Networking::SimpleAsyncHTTP::DEFER = 0;
-    $Slim::Networking::SimpleAsyncHTTP::ROUTES{ $slug->($top) } = yearFixture($top, 'Landed');
     my $probed;
     Plugins::PitchforkReviews::API::getLatestYear(sub { $probed = shift }, force => 1);
     is('a resweep probe is answered, not adopted by the in-flight fetch', $probed, $top);
@@ -3216,6 +3288,222 @@ $T::Prefs::P{svc_priority_deezer} = 3;
         my $it = $resolveItems->('this mirror weighs a ton' => [ $c->('This Mirror Weighs a Ton', 2) ]);
         ok('a lone match offers no alternatives', !$it->{_alt});
     }
+}
+
+# ===========================================================================
+# 24. EVERY YEAR-END LIST IS FOUND THROUGH ITS DECEMBER SITEMAP (1.0.13)
+#
+# The 2026 list was published at /story/best-albums-2026/; the old code GUESSED archive
+# addresses, both 404'd, and the section stuck on 2025. Pitchfork never moves a /story/
+# article into the archive, so guessing could never reach it. Now the ONE way, for every
+# year: read sitemap-<year>-12.xml, take the list's address, read the page there.
+# tools/live_yearsitemap.pl runs the same path against the live site (11/11 years).
+# ===========================================================================
+{
+    my $top   = Plugins::PitchforkReviews::API::_topYear();
+    my $mapOf = sub { sprintf(Plugins::PitchforkReviews::API::YEAR_SITEMAP(), $_[0]) };
+    my $story = sub { "https://pitchfork.com/story/best-albums-$_[0]/" };
+    my $arch  = sub { "https://pitchfork.com/features/lists-and-guides/best-albums-$_[0]/" };
+    my $xml   = sub { '<?xml version="1.0"?><urlset>' . join('', map { "<url><loc>$_</loc></url>" } @_) . '</urlset>' };
+    my $gets  = sub { join ' ', @Slim::Networking::SimpleAsyncHTTP::GETS };
+    my $R     = \%Slim::Networking::SimpleAsyncHTTP::ROUTES;
+
+    # --- A FRESH INSTALL FINDS THE /story/ LIST: the failure this release fixes
+    reset_all();
+    $R->{ $mapOf->($top) } = $xml->('https://pitchfork.com/reviews/albums/x/', $story->($top));
+    $R->{ $story->($top) } = yearFixture($top, 'Story');
+    my $latest;
+    Plugins::PitchforkReviews::API::getLatestYear(sub { $latest = shift });
+    is('fresh install: the newest list is found', $latest, $top);
+    is('...through two requests: its December sitemap, then the page it names',
+       $gets->(), $mapOf->($top) . ' ' . $story->($top));
+    is('...and stored from that page', $Plugins::PitchforkReviews::DB::LISTS{"year:$top"}[0]{artist}, 'Story 1');
+
+    # --- AN OLDER YEAR IS FOUND THE SAME WAY, at its archive address
+    reset_all();
+    my $old = $top - 1;
+    $R->{ $mapOf->($old) } = $xml->($arch->($old));
+    $R->{ $arch->($old) }  = yearFixture($old, 'Old');
+    my $got;
+    Plugins::PitchforkReviews::API::getYearList($old, sub { $got = $_[0] });
+    is('older year: sitemap, then its archive page', $gets->(), $mapOf->($old) . ' ' . $arch->($old));
+    is('...answered from it', $got->[0]{artist}, 'Old 1');
+
+    # --- NOVEMBER: the December sitemap does not exist yet
+    reset_all();
+    $Slim::Networking::SimpleAsyncHTTP::NO_AUTOMAP = 1;
+    my @nov;
+    Plugins::PitchforkReviews::API::getYearList($top, sub { push @nov, $_[0] });
+    is('no sitemap yet: called back exactly once, empty', scalar(@nov) . ':' . scalar(@{ $nov[0] // [] }), '1:0');
+    is('...for two requests: the sitemap (a 117-byte 404 live), then the backup address (1.0.14)',
+       $gets->(), $mapOf->($top) . ' ' . $story->($top));
+    ok('...and the miss marker bounds the next sweep', Plugins::PitchforkReviews::DB::kvGet("pfr:yearmiss:$top"));
+    $Slim::Networking::SimpleAsyncHTTP::NO_AUTOMAP = 0;
+
+    # --- DECEMBER, BEFORE PUBLICATION: the sitemap exists but names no list
+    reset_all();
+    $R->{ $mapOf->($top) } = $xml->('https://pitchfork.com/reviews/albums/x/', $story->("$top-so-far"));
+    my @dec;
+    Plugins::PitchforkReviews::API::getYearList($top, sub { push @dec, $_[0] });
+    is('not published: called back once, empty, after the sitemap and the backup address',
+       scalar(@dec) . ':' . scalar(@{ $dec[0] // [] }) . ':' . scalar(@Slim::Networking::SimpleAsyncHTTP::GETS), '1:0:2');
+
+    # --- THE PAGE THE SITEMAP NAMES FAILS: the stored copy is kept, never emptied
+    reset_all();
+    my $cy = Plugins::PitchforkReviews::API::_nowYear();
+    $R->{ $mapOf->($cy) } = $xml->($story->($cy));          # named, but the page is not routed -> 404
+    dbStale("year:$cy", [ { artist => 'Stored', album => 'Stored', rank => 1 } ]);
+    $Plugins::PitchforkReviews::DB::AGE{"year:$cy"} = Plugins::PitchforkReviews::API::YEAR_TTL() + 1;
+    my @kept;
+    # `nostale`: without it _shareFetch hands back the stale copy BEFORE any request, and
+    # this would pass even with the failure path broken (review of 1.0.16). Now the answer
+    # IS the failure path's.
+    Plugins::PitchforkReviews::API::getYearList($cy, sub { push @kept, $_[0] }, nostale => 1);
+    is('page fails: the failure path answers once, with the stored list',
+       scalar(@kept) . ' ' . ($kept[-1] && $kept[-1][0] ? $kept[-1][0]{artist} : ''), '1 Stored');
+    is('...and the failed sweep left the stored list in place',
+       $Plugins::PitchforkReviews::DB::LISTS{"year:$cy"}[0]{artist}, 'Stored');
+
+    # --- A CLOSED, STORED YEAR COSTS NOTHING: not even the sitemap
+    reset_all();
+    dbFresh('year:2019', [ { artist => 'Held', album => 'Held', rank => 1 } ]);
+    Plugins::PitchforkReviews::API::getYearList(2019, sub { $got = $_[0] });
+    is('stored closed year: no request at all', scalar @Slim::Networking::SimpleAsyncHTTP::GETS, 0);
+
+    # --- A READER FAULT STILL ANSWERS: $done is called after a die in the parse.
+    # DEFERRED, because that is where it matters: a real answer arrives later, OUTSIDE
+    # _issueFetch's guard, so a die there would strand the year's slot for the life of the
+    # process. With an instant answer the outer guard catches it and the test cannot tell.
+    reset_all();
+    $Slim::Networking::SimpleAsyncHTTP::DEFER = 1;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 1;
+    $R->{ $mapOf->($top) } = $xml->($story->($top));
+    my @die;
+    my $escaped;
+    {
+        no warnings 'redefine';
+        local *Plugins::PitchforkReviews::API::_yearSitemapLink = sub { die "synthetic\n" };
+        Plugins::PitchforkReviews::API::getYearList($top, sub { push @die, $_[0] });
+        $Slim::Networking::SimpleAsyncHTTP::DEFER = 0;
+        eval { Slim::Networking::SimpleAsyncHTTP::flush(); 1 } or $escaped = 1;
+    }
+    ok('reader fault: nothing escapes the late answer', !$escaped);
+    is('reader fault: called back exactly once, empty', scalar(@die) . ':' . scalar(@{ $die[0] // [] }), '1:0');
+
+    # --- A PAGE REQUEST THAT THROWS AFTER THE SITEMAP ANSWERED does not strand the year
+    # (1.0.15, review of 1.0.14, finding 1). The page is issued from INSIDE the sitemap's late
+    # response, where the guard around the first request has long returned. DEFERRED for
+    # the reason given at the reader-fault block above.
+    reset_all();
+    $Slim::Networking::SimpleAsyncHTTP::DEFER = 1;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 1;
+    $R->{ $mapOf->($top) } = $xml->($story->($top));
+    $R->{ $story->($top) } = yearFixture($top, 'Recovered');
+    $Slim::Networking::SimpleAsyncHTTP::DIE_ON_URL = $story->($top);
+    my (@thrown, $esc);
+    Plugins::PitchforkReviews::API::getYearList($top, sub { push @thrown, $_[0] });
+    $Slim::Networking::SimpleAsyncHTTP::DEFER = 0;
+    eval { Slim::Networking::SimpleAsyncHTTP::flush(); 1 } or $esc = 1;
+    ok('page throw: nothing escapes the late answer', !$esc);
+    is('page throw: the caller is answered exactly once', scalar @thrown, 1);
+    # The transport recovers: the NEXT open must fetch, not join a dead slot.
+    $Slim::Networking::SimpleAsyncHTTP::DIE_ON_URL = undef;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 0;
+    my $after;
+    Plugins::PitchforkReviews::API::getYearList($top, sub { $after = $_[0] });
+    is('...and the next open is answered with the list, not left on a stranded slot',
+       ($after && $after->[0] ? $after->[0]{artist} : ''), 'Recovered 1');
+
+    # --- EXACTLY ONCE, even when a caller's own callback throws inside the answer. With an
+    # instant (synchronous) answer that throw unwinds through the page request's guard,
+    # which answers AGAIN; the once-guard in getYearList is what keeps it to one call.
+    reset_all();
+    $R->{ $mapOf->($top) } = $xml->($story->($top));
+    $R->{ $story->($top) } = yearFixture($top, 'Once');
+    my $calls = 0;
+    eval { Plugins::PitchforkReviews::API::getYearList($top, sub { $calls++; die "caller throws\n" }, force => 1); 1 };
+    is('a throwing caller is still called exactly once', $calls, 1);
+
+    # --- COALESCING HOLDS ACROSS THE SITEMAP READ: the slot is claimed before it, so a
+    # second caller joins instead of sending a second sitemap read and page fetch.
+    reset_all();
+    $Slim::Networking::SimpleAsyncHTTP::DEFER = 1;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 1;
+    $R->{ $mapOf->($top) } = $xml->($story->($top));
+    $R->{ $story->($top) } = yearFixture($top, 'Joined');
+    my (@a, @b);
+    Plugins::PitchforkReviews::API::getYearList($top, sub { push @a, $_[0] });
+    Plugins::PitchforkReviews::API::getYearList($top, sub { push @b, $_[0] });
+    is('joined: one sitemap read in flight', $gets->(), $mapOf->($top));
+    Slim::Networking::SimpleAsyncHTTP::flush();                 # sitemap answers -> page asked for
+    is('joined: then one page fetch', $gets->(), $mapOf->($top) . ' ' . $story->($top));
+    $Slim::Networking::SimpleAsyncHTTP::DEFER = 0;
+    $Slim::Networking::SimpleAsyncHTTP::DEFER_SITEMAPS = 0;
+    Slim::Networking::SimpleAsyncHTTP::flush();                 # page answers
+    is('joined: both callers answered once, from the page',
+       scalar(@a) . scalar(@b) . ' ' . ($a[0][0]{artist} // '') . ' ' . ($b[0][0]{artist} // ''), '11 Joined 1 Joined 1');
+}
+
+# ===========================================================================
+# 25. THE BACKUP ADDRESS (1.0.14): when the sitemap names none, or its page fails
+#
+# The monthly sitemap layout is ~7 months old (first captured 2026-05-01), so each year
+# also has ONE known address, by era: archive for 2016-2025 (2016-2018 by their own
+# names), /story/ from 2026 (Pitchfork never moves a /story/ list into the archive).
+# tools/live_yearsitemap.pl checks every one equals the sitemap's answer (11/11).
+# ===========================================================================
+{
+    my $G     = Plugins::PitchforkReviews::API->can('_yearGuessUrl');
+    my $mapOf = sub { sprintf(Plugins::PitchforkReviews::API::YEAR_SITEMAP(), $_[0]) };
+    my $xml   = sub { '<?xml version="1.0"?><urlset>' . join('', map { "<url><loc>$_</loc></url>" } @_) . '</urlset>' };
+    my $gets  = sub { join ' ', @Slim::Networking::SimpleAsyncHTTP::GETS };
+    my $R     = \%Slim::Networking::SimpleAsyncHTTP::ROUTES;
+    my $LG    = 'https://pitchfork.com/features/lists-and-guides/';
+
+    is('backup 2016: its numeric-prefixed archive name', $G->(2016), "${LG}9980-the-50-best-albums-of-2016/");
+    is('backup 2018: the older archive wording',          $G->(2018), "${LG}the-50-best-albums-of-2018/");
+    is('backup 2025: the last archive year',              $G->(2025), "${LG}best-albums-2025/");
+    is('backup 2026: /story/, never an archive guess',    $G->(2026), 'https://pitchfork.com/story/best-albums-2026/');
+    is('backup 2031: a future year is /story/ too',       $G->(2031), 'https://pitchfork.com/story/best-albums-2031/');
+
+    # --- THE SITEMAP IS GONE (renamed, say): every era is still found through its backup
+    for my $y (2016, 2020, 2026) {
+        reset_all();
+        $Slim::Networking::SimpleAsyncHTTP::NO_AUTOMAP = 1;
+        $R->{ $G->($y) } = yearFixture($y, "Backup$y");
+        my $got;
+        Plugins::PitchforkReviews::API::getYearList($y, sub { $got = $_[0] });
+        is("sitemap gone, $y: found at its backup address", ($got->[0]{artist} // ''), "Backup$y 1");
+        is("...after the one sitemap miss", $gets->(), $mapOf->($y) . ' ' . $G->($y));
+    }
+    $Slim::Networking::SimpleAsyncHTTP::NO_AUTOMAP = 0;
+
+    # --- THE SITEMAP NAMES AN ADDRESS WHOSE PAGE FAILS: the backup is tried next
+    reset_all();
+    my $y = 2026;
+    $R->{ $mapOf->($y) } = $xml->('https://pitchfork.com/story/the-50-best-albums-of-2026-renamed/');
+    $R->{ $G->($y) }     = yearFixture($y, 'Fallback');
+    my $fb;
+    Plugins::PitchforkReviews::API::getYearList($y, sub { $fb = $_[0] });
+    # (the renamed page matches no list name, so the reader skips it: the backup is the one address)
+    is('a sitemap naming no LIST page: the backup answers', ($fb->[0]{artist} // ''), 'Fallback 1');
+
+    reset_all();
+    $R->{ $mapOf->($y) } = $xml->('https://pitchfork.com/features/best-albums-2026/');   # a list name, but 404
+    $R->{ $G->($y) }     = yearFixture($y, 'Fallback');
+    Plugins::PitchforkReviews::API::getYearList($y, sub { $fb = $_[0] });
+    is('the named page 404s: the backup answers', ($fb->[0]{artist} // ''), 'Fallback 1');
+    is('...in order: sitemap, its page, the backup',
+       $gets->(), $mapOf->($y) . ' https://pitchfork.com/features/best-albums-2026/ ' . $G->($y));
+
+    # --- THE BACKUP COSTS NOTHING WHEN THE SITEMAP WORKS: same address, not fetched twice
+    reset_all();
+    $R->{ $mapOf->($y) } = $xml->($G->($y));                  # the 404 case: page not routed
+    my @once;
+    Plugins::PitchforkReviews::API::getYearList($y, sub { push @once, $_[0] });
+    is('sitemap address == backup: the page is asked for once, not twice',
+       $gets->(), $mapOf->($y) . ' ' . $G->($y));
+    is('...and the caller is answered once', scalar @once, 1);
 }
 
 printf "\n%d passed, %d failed\n", $p, $f;

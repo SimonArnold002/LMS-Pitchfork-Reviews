@@ -3,6 +3,32 @@
 All notable changes to **Pitchfork Reviews** are listed here.
 Versions follow `MAJOR.MINOR.PATCH`.
 
+## 1.0.17 — 2026-12-02
+
+The Best Albums of 2026 is here, and a review no longer plays a one-track single in place of the album it reviews.
+
+### Improvements
+
+- **The Best Albums of 2026.** Pitchfork published this year's list at a new address the plugin had no way to
+  find, so the section stayed on 2025. Every year-end list, 2016 to the newest, is now found through Pitchfork's
+  own index of its pages, with each year's known address as a backup. The new list opens as the newest, and the
+  plugin keeps checking from November so next year's appears without an update.
+- **The album, not the single.** Where an artist has a single with the same name as the album under review, the
+  review now plays the album. The single is still offered on the album page, as "Another release with this
+  name · Single".
+- **Waiting for the album.** If a service has only the single so far, that plays for now and the plugin checks
+  again each day, so the album takes over as soon as the service carries it.
+- **Single and album say which is which.** On a review's detail page, a single and an album with the same name
+  are labelled, so the two rows no longer look identical.
+- **The Pitchfork mark follows your theme in Material.** The Apps view, settings, list and home-shelf headers
+  and the "Read the full review" row draw it in the theme colour, like Material's own icons. The section tiles
+  and the plugin-manager icon stay in colour.
+
+### Fixes
+
+- **Best Albums of the Year stuck on 2025** after Pitchfork published the 2026 list at its new address.
+- **A review covering two records** could swap the EP it reviews for a single with the same name.
+
 ## 1.0.2 — 2026-09-20
 
 The streaming service a review plays from is now shown as a small badge on the album artwork.

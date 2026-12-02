@@ -22,7 +22,7 @@ Tested on LMS 9.x with the **Material Skin**. The web skins, **Default** and **C
 | **Genres** | Each review shows its Pitchfork genre(s) on the row and detail page | Nothing |
 | **Read the full review** | Links out to Pitchfork; the plugin shows only artist, album, date, genre and the short capsule | Nothing |
 | **Refresh** | A row at the top of each list re-fetches the feed and re-matches on demand | Nothing |
-| **Not the right album?** | Where a service carries another release under the same name it is offered on the album page, alongside a Refresh that re-searches from scratch | A streaming plugin |
+| **Not the right album?** | Where a service carries another release under the same name (another edition, or a same-titled single) it is offered on the album page, alongside a Refresh that re-searches from scratch | A streaming plugin |
 | **Reviews covering two records** | A review titled *A / B* — a pair issued together — resolves both; the first plays from the row, the second rides into the drill-in | A streaming plugin |
 | **Grid or list view** | Every row carries artwork, so Material's thumbnail/grid toggle stays available | Material Skin |
 | **Material home shelves** | Best New Music, High Scoring Albums, Latest Reviews and Best Albums of the Year as scrollable rows on the Material home page | Material Skin · **Play: a streaming plugin** |
@@ -92,7 +92,7 @@ Tap **Sorted by** to switch between **Best first** (#1 at the top, the default) 
 
 To browse an earlier year, tap **Choose a year** — every list back to **2016** is there. Picking one takes you straight to that list, and the year you chose is remembered, so the section opens on it next time. Because these entries are a ranked list rather than dated reviews, the rows are numbered and shown in rank order instead of under genre or week dividers, and the link out goes to the list itself (Pitchfork doesn't publish a separate review link for each entry).
 
-**The year is always named.** Whichever year you're on is shown as **"2025 - Best Albums"** in bold above the list, in the page title, on the **Choose a year** row, and on the Material home shelf — so you never have to guess which one you're reading, and changing the year updates all of them at once. (The app tile itself stays "Best Albums of the Year": it's the one surface that can't be redrawn when the year changes, so it names no year rather than showing a stale one.) The one exception is deliberate: when a **newer list is published**, it takes over from the year you'd been on, so you always land on the current one in December.
+**The year is always named.** Whichever year you're on is shown as **"2026 - Best Albums"** in bold above the list, in the page title, on the **Choose a year** row, and on the Material home shelf — so you never have to guess which one you're reading, and changing the year updates all of them at once. (The app tile itself stays "Best Albums of the Year": it's the one surface that can't be redrawn when the year changes, so it names no year rather than showing a stale one.) The one exception is deliberate: when a **newer list is published**, it takes over from the year you'd been on, so you always land on the current one in December.
 
 **Refresh**, **Choose a year** and **Sorted by** sit together in an **Options** section at the top of the view, with the albums below under their own heading.
 

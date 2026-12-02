@@ -56,9 +56,6 @@ BEGIN {
         return 1;
     }
     sub listAge    { exists $LISTS{$_[0]} ? ($AGE{$_[0]} // 0) : undef }
-    sub forget     { delete $LISTS{$_[0]}; delete $AGE{$_[0]}; delete $VER{$_[0]}; 1 }
-    sub forgetAll  { %LISTS = (); %AGE = (); %VER = (); 1 }
-    sub storedKeys { sort keys %LISTS }
     sub reset_db   { %LISTS = (); %AGE = (); %VER = ();  kvReset(); }
     # KV SIDE (0.9.11) — the resolve cache, the newest-year answer and the negative
     # markers all live here now, not in Slim::Utils::Cache. A REAL in-memory store:
@@ -328,15 +325,40 @@ is('no state at all',      scalar @{ $API_NS->can('_parseYear')->('<html></html>
 is('state with no article', scalar @{ $API_NS->can('_parseYear')->(page([]), 2025, 'u') }, 0);
 is('body with no entries',  scalar @{ $API_NS->can('_parseYear')->(page([['p','just prose']]), 2025, 'u') }, 0);
 
-print "--- slug eras ---\n";
-my @u25 = $API_NS->can('_yearUrls')->(2025);
-my @u18 = $API_NS->can('_yearUrls')->(2018);
-my @u16 = $API_NS->can('_yearUrls')->(2016);
-is('2019+ uses best-albums-<year>', $u25[0], 'https://pitchfork.com/features/lists-and-guides/best-albums-2025/');
-is('2017-18 use the older wording', $u18[0], 'https://pitchfork.com/features/lists-and-guides/the-50-best-albums-of-2018/');
-is('2016 uses its numeric slug',    $u16[0], 'https://pitchfork.com/features/lists-and-guides/9980-the-50-best-albums-of-2016/');
-ok('a future year is tried under BOTH modern forms', scalar(@{[ $API_NS->can('_yearUrls')->(2030) ]}) == 2);
-ok('a pinned era year is tried once', scalar(@u16) == 1);
+print "--- the list's address comes from its December sitemap (1.0.13) ---\n";
+# Each line below is a real <loc> from Pitchfork's sitemap-<year>-12.xml (2026-12-02),
+# including the near-misses that share the file: the genre lists, the "list-and-guides"
+# typo address, and an article whose name merely CONTAINS "best-albums".
+{
+    my $map = sub { '<?xml version="1.0" encoding="UTF-8"?><urlset>'
+                    . join('', map { "<url><loc>$_</loc><lastmod>x</lastmod></url>" } @_) . '</urlset>' };
+    my $link = $API_NS->can('_yearSitemapLink');
+    my $P = 'https://pitchfork.com';
+    my $dec25 = $map->("$P/features/list-and-guides/best-rap-albums-2025/",
+                       "$P/features/lists-and-guides/best-electronic-albums-2025/",
+                       "$P/features/lists-and-guides/best-pop-albums-2025/",
+                       "$P/features/lists-and-guides/best-rock-albums-2025/",
+                       "$P/features/lists-and-guides/best-albums-2025/");
+    is('2025: the list, not a genre list beside it', $link->($dec25, 2025), "$P/features/lists-and-guides/best-albums-2025/");
+    is('2026: the /story/ address no guess reached',
+       $link->($map->("$P/reviews/albums/peter-gabriel-o-i/", "$P/story/best-albums-2026/"), 2026), "$P/story/best-albums-2026/");
+    is('2022: an article that merely contains "best-albums" is not the list',
+       $link->($map->("$P/thepitch/how-sudan-archives-exploded-her-sound-to-make-one-of-the-years-best-albums/",
+                      "$P/features/lists-and-guides/best-albums-2022/"), 2022), "$P/features/lists-and-guides/best-albums-2022/");
+    is('2018: the older wording', $link->($map->("$P/features/lists-and-guides/the-50-best-albums-of-2018/"), 2018),
+       "$P/features/lists-and-guides/the-50-best-albums-of-2018/");
+    is('2016: the numeric-prefixed form', $link->($map->("$P/features/lists-and-guides/9980-the-50-best-albums-of-2016/"), 2016),
+       "$P/features/lists-and-guides/9980-the-50-best-albums-of-2016/");
+    is('a future "best-albums-of-<year>" name is still recognised',
+       $link->($map->("$P/story/best-albums-of-2027/"), 2027), "$P/story/best-albums-of-2027/");
+    ok('the list not published yet: no address', !defined $link->($dec25, 2026));
+    ok('another year\'s list is never taken for this one', !defined $link->($map->("$P/story/best-albums-2025/"), 2026));
+    ok('a "so far" list is not the year-end list', !defined $link->($map->("$P/story/best-albums-2026-so-far/"), 2026));
+    ok('"the 100 best albums of" is a different list', !defined $link->($map->("$P/story/the-100-best-albums-of-2026/"), 2026));
+    ok('an address off pitchfork.com is never taken', !defined $link->($map->('https://example.com/best-albums-2026/'), 2026));
+    ok('a 404 page body: no address', !defined $link->('<html>Page Not Found</html>', 2026));
+    ok('no text: no address', !defined $link->(undef, 2026));
+}
 
 print "--- the self-promoting timeline (injectable clock) ---\n";
 {

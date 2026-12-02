@@ -68,7 +68,6 @@ BEGIN {
     $INC{'Plugins/PitchforkReviews/DB.pm'} = __FILE__;
     package Plugins::PitchforkReviews::DB;
     sub getList { undef } sub putList { 1 } sub listAge { undef }
-    sub forget { 1 } sub forgetAll { 1 } sub storedKeys { () }
     # kvSet RECORDS rather than discarding (0.9.29), because the TTL a resolve chooses is
     # itself an assertion now — see section 3b. kvGet still returns undef, so nothing is
     # ever SERVED from here and the assertions above stay non-vacuous.
@@ -895,6 +894,27 @@ print "\n3e. the TTL table, enumerated\n";
             ok("$names{$from} -> $names{$to} still changes the TTL somewhere", $moves > 0);
         }
     }
+
+    # THE STAND-IN FLAG, WALKED OVER THE SAME CELLS (1.0.7, code review of 1.0.6 finding 5). The
+    # sixth argument (1.0.5) had two point tests only. Its whole contract, cell by cell, with and
+    # without the fifth (`$unverified`, every service flagged): a winning cell is held a day
+    # whatever else is true, and a cell with no winner is EXACTLY what it was without the flag.
+    # The oracle is stated from the contract, not by re-reading the sub. Anti-tested: a flag
+    # read ABOVE the `$nitems` test fails only here — 5e's point test ("a miss is still
+    # NOMATCH") cannot see it, because STREAM_NOMATCH_TTL and STREAM_UNVALIDATED_TTL are both a
+    # day; the INCONCLUSIVE cells are what tell them apart.
+    my @allFlagged = (1, 1, 1);
+    my @standBad;
+    for my $c (@cells) {
+        my (undef, undef, undef, $nitems) = @$c;
+        for my $unv (undef, \@allFlagged) {
+            my $want = $nitems ? $UNVAL : $ttl->(@$c, $unv, 0);
+            push @standBad, $c if $ttl->(@$c, $unv, 1) != $want;
+        }
+    }
+    is('stand-in: every cell x {no flags, all flagged} keeps its contract', scalar(@standBad), 0);
+    ok('stand-in: the flag still CHANGES some cell (it is not decorative)',
+        scalar grep { $ttl->(@$_, undef, 1) != $ttl->(@$_, undef, 0) } @cells);
 }
 
 # --- 4. _releaseAlts: offer the rival, never adjudicate ---------------------
@@ -936,6 +956,395 @@ print "\n4. release alts — editions collapse, releases do not\n";
     my ($alt) = $alts->($prim, $res->($prim, cand($SINGLE)));
     ok('the cached node is not tagged in place', !exists $prim->{_altkind});
     ok('the alt is a distinct hashref', $alt != $prim);
+}
+
+# =============================================================================
+print "\n# 5. SIZE: a same-titled single never takes an album review's row, and is offered (1.0.3)\n";
+# =============================================================================
+# THE FIELD CASES, measured live 2026-10-21 (2 of 68 Qobuz rows), both a 1-track title-track
+# single beside the album with the SAME title, so 0.9.27's title rule could not split them:
+#   (b) Troye Sivan - She's the Best: artist search returns the single at 7, the album at 21;
+#       both exact, so service order decided and the single took the row.
+#   (a) @ - Autosmile (17 Oct): the artist search returned the single and NOT the album; the
+#       single was exact, so the title leg (which had the album, first) never ran.
+# Pitchfork files every review PFR reads under "Albums" and marks an EP in the title, so an
+# exact SINGLE is evidence the album is missing or behind it. Sizes are the Discography rule.
+sub scand { my ($t, $size, $who) = @_;
+            return { name => ($who // 'Troye Sivan') . " - $t", _svctitle => $t, image => 'c.jpg',
+                     (defined $size ? (_size => $size) : ()) } }
+my $TROYE = "She's the Best";
+{
+    my $sz = $B->can('_candSize');
+    print "5a. _candSize — counts first, duration decides a long short record\n";
+    is('Qobuz 1-track single',                    $sz->({ tracks_count => 1,  duration => 213 }),  'single');
+    is('Qobuz 12-track album',                    $sz->({ tracks_count => 12, duration => 2556 }), 'album');
+    is('SML: 2 tracks, 48 min is an ALBUM',        $sz->({ tracks_count => 2,  duration => 2880 }), 'album');
+    is('Ambarchi: 2 tracks, 43 min is an ALBUM',   $sz->({ tracks_count => 2,  duration => 2580 }), 'album');
+    is('a 3-track, 23-minute EP reads single (why an EP review is exempt, 5b)',
+                                                  $sz->({ tracks_count => 3,  duration => 1380 }), 'single');
+    is('4 tracks, 15 min is an EP',                $sz->({ tracks_count => 4,  duration => 900 }),  'ep');
+    is('7 short tracks is an album (count > 6)',   $sz->({ tracks_count => 7,  duration => 1200 }), 'album');
+    is('TIDAL count field',                        $sz->({ numberOfTracks => 1 }), 'single');
+    is('TIDAL stated type, no counts',             $sz->({ type => 'EP' }), 'ep');
+    is('Deezer: the count beats record_type',      $sz->({ nb_tracks => 1, record_type => 'album' }), 'single');
+    is('Deezer: record_type when no count',        $sz->({ record_type => 'single' }), 'single');
+    is('Deezer entity `type` never outranks a count', $sz->({ nb_tracks => 10, type => 'album' }), 'album');
+    ok('nothing stated -> unknown',               !defined $sz->({}));
+    ok('a junk count -> unknown',                 !defined $sz->({ tracks_count => 'x' }));
+    ok('not a hash -> unknown',                   !defined $sz->(undef));
+
+    my $sv = sub { $sz->($B->can('_spotifySizeView')->(@_)) };
+    is('Spotify album_type album',                 $sv->({ album_type => 'album', total_tracks => 2 }), 'album');
+    is('Spotify compilation',                      $sv->({ album_type => 'compilation' }), 'album');
+    is('Spotify single, 1 track',                  $sv->({ album_type => 'single', total_tracks => 1 }), 'single');
+    is('Spotify files EPs as single: 5 tracks -> ep', $sv->({ album_type => 'single', total_tracks => 5 }), 'ep');
+    ok('Spotify single with no count -> unknown',  !defined $sv->({ album_type => 'single' }));
+    ok('Spotify with nothing -> unknown',          !defined $sv->({}));
+}
+{
+    print "5b. _reviewIsEp — Pitchfork's only format marker\n";
+    my $ep = $B->can('_reviewIsEp');
+    ok('"I Wander EP" is an EP review',  $ep->('I Wander EP'));
+    ok('"Faith EP" is an EP review',     $ep->('Faith EP'));
+    ok('"Autosmile" is not',            !$ep->('Autosmile'));
+    ok('"Foo LP" is not',               !$ep->('Foo LP'));
+    ok('"Sleep" is not (a word ending in ep)', !$ep->('Sleep'));
+    ok('a bare "EP" title is not (the _stripFmt rule: needs a base)', !$ep->('EP'));
+}
+{
+    print "5c. the row — among exact titles, not a single\n";
+    my $r = resolve('Troye Sivan', $TROYE,
+        Qobuz => { script => [ [ scand($TROYE, 'single'), scand($TROYE, 'album') ] ] });
+    my @t = map { $_->{_size} // '' } @{ $r->{items} || [] };
+    is('Troye: the ALBUM takes the row',          $t[0], 'album');
+    is('...the single is kept, behind it',        $t[1], 'single');
+    is('...nothing dropped',                      scalar(@t), 2);
+    is('...and the CACHED order agrees (what a later open replays)',
+        ($WROTE[-1]{items}[0] || {})->{_size}, 'album');
+    is('one query: an exact album in leg 1 settles it', scalar(queries()), 1);
+
+    $r = resolve('Troye Sivan', $TROYE, Qobuz => { script => [ [ scand($TROYE), scand($TROYE, 'album') ] ] });
+    is('CONTROL: unknown size is not single — service order stands',
+        ($r->{items}[0] || {})->{_size} // 'undef', 'undef');
+
+    $r = resolve('Troye Sivan', $TROYE, Qobuz => { script => [ [ scand($TROYE, 'album'), scand("$TROYE (Deluxe)", 'album') ] ] });
+    is('CONTROL: two album-sized editions keep service order', (titles($r))[0], $TROYE);
+
+    $r = resolve('Deafheaven', 'Bomb EP', Qobuz => { script => [
+        [ scand('Bomb', 'single', 'Deafheaven'), scand('Bomb', 'album', 'Deafheaven') ] ] });
+    is('an EP REVIEW keeps its single-sized match (3-track EPs exist)',
+        ($r->{items}[0] || {})->{_size}, 'single');
+
+    $r = resolve('Troye Sivan', $TROYE, Qobuz => { script => [
+        [ scand($TROYE, 'single'), scand("$TROYE (Live)", 'album') ], [] ] });
+    is('only EXACT titles compete: a loose album never beats an exact single', (titles($r))[0], $TROYE);
+
+    my $pick = $B->can('_rowPick');
+    is('_rowPick: nothing exact -> 0', $pick->($TROYE, [ scand('Other', 'album'), scand('Else', 'album') ]), 0);
+    is('_rowPick: all exact singles -> the first', $pick->($TROYE, [ scand($TROYE, 'single'), scand($TROYE, 'single') ]), 0);
+    is('_rowPick: reaches past a loose row and an exact single',
+        $pick->($TROYE, [ scand('Other', 'album'), scand($TROYE, 'single'), scand($TROYE, 'album') ]), 2);
+}
+{
+    print "5d. the title leg — an exact single does not settle an album review\n";
+    my $w = $B->can('_wantsTitleRetry');
+    ok('exact single only -> retry',                 $w->($TROYE, [ scand($TROYE, 'single') ]));
+    ok('exact single + exact album -> no retry',    !$w->($TROYE, [ scand($TROYE, 'single'), scand($TROYE, 'album') ]));
+    ok('exact album only -> no retry',              !$w->($TROYE, [ scand($TROYE, 'album') ]));
+    ok('exact EP-sized -> no retry',                !$w->($TROYE, [ scand($TROYE, 'ep') ]));
+    ok('exact, size unknown -> no retry (no evidence)', !$w->($TROYE, [ scand($TROYE) ]));
+    ok('an EP review: exact single-sized -> no retry', !$w->('Bomb EP', [ scand('Bomb', 'single') ]));
+
+    my $FOUND = $B->can('STREAM_FOUND_TTL')->();
+    my $r = resolve('@', 'Autosmile', Qobuz => { script => [
+        [ scand('Autosmile', 'single', '@') ],     # 17 Oct: the artist leg had only the single
+        [ scand('Autosmile', 'album',  '@') ],     # the title leg returned the album, first
+    ] });
+    my @q = queries();
+    is('Autosmile: two legs were run',            scalar(@q), 2);
+    is('...leg 2 asked for the title',            $q[1], 'Autosmile');
+    is('...and the ALBUM takes the row',          ($r->{items}[0] || {})->{_size}, 'album');
+    is('...the single kept behind it',            ($r->{items}[1] || {})->{_size}, 'single');
+    is('...validated: leg 2 answered',            ttl_written(), $FOUND);
+
+    $r = resolve('@', 'Autosmile', Qobuz => { script => [
+        [ scand('Autosmile', 'single', '@') ], [ scand('Autosmile', 'single', '@') ] ] });
+    is('leg 2 finds no album: the single still plays', ($r->{items}[0] || {})->{_size}, 'single');
+    is('...listed once',                          scalar(@{ $r->{items} }), 1);
+
+    # 1.0.5: THE STAND-IN IS HELD A DAY, NOT THIRTY. The retry exists because an exact single on an
+    # album review means the album is missing; pinning the single for STREAM_FOUND_TTL kept it
+    # missing for a month after the service got it (the code review of 1.0.4, finding 1).
+    my $UNVAL = $B->can('STREAM_UNVALIDATED_TTL')->();
+    is('...and is held a DAY, so the album is picked up', ttl_written(), $UNVAL);
+    resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', 'single', '@') ], [] ] });
+    is('leg 2 answers empty: same hold',          ttl_written(), $UNVAL);
+    resolve('@', 'Autosmile', Qobuz => { script => [ [], [ scand('Autosmile', 'single', '@') ] ] });
+    is('only leg 2 had the single: same hold',    ttl_written(), $UNVAL);
+    # CONTROLS — every shape that is NOT a stand-in keeps the thirty days.
+    resolve('Deafheaven', 'Bomb EP', Qobuz => { script => [ [ scand('Bomb', 'single', 'Deafheaven') ] ] });
+    is('CONTROL: an EP review\'s single-sized EP keeps FOUND', ttl_written(), $FOUND);
+    resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', undef, '@') ] ] });
+    is('CONTROL: unknown size keeps FOUND',       ttl_written(), $FOUND);
+    resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', 'ep', '@') ] ] });
+    is('CONTROL: an EP-sized exact keeps FOUND',  ttl_written(), $FOUND);
+    resolve('@', 'Autosmile', Qobuz => { script => [
+        [ scand('Autosmile', 'single', '@') ], [ scand('Autosmile', 'album', '@') ] ] });
+    is('CONTROL: the album found by leg 2 keeps FOUND (its single behind it)', ttl_written(), $FOUND);
+    resolve('@', 'Autosmile', Qobuz => { script => [
+        [ scand('Autosmile (Live)', 'single', '@') ], [ scand('Autosmile (Live)', 'single', '@') ] ] });
+    is('CONTROL: a LOOSE single is not a stand-in (0.9.29 table unchanged)', ttl_written(), $FOUND);
+
+    my $si = $B->can('_singleStandIn');
+    ok('_singleStandIn: exact single, album review',  $si->('Autosmile', scand('Autosmile', 'single')));
+    ok('_singleStandIn: not on an EP review',        !$si->('Bomb EP',   scand('Bomb', 'single')));
+    ok('_singleStandIn: not a loose single',         !$si->('Autosmile', scand('Autosmile (Live)', 'single')));
+    ok('_singleStandIn: not an album',               !$si->('Autosmile', scand('Autosmile', 'album')));
+    ok('_singleStandIn: not an unknown size',        !$si->('Autosmile', scand('Autosmile')));
+    my $st = $B->can('_streamTtl');
+    my $A  = $B->can('OUTCOME_ANSWERED')->();
+    is('_streamTtl: the flag shortens a checked winner',   $st->([$A], 1, 0, 1, [0], 1), $UNVAL);
+    is('_streamTtl: ...and only with items (a miss is still NOMATCH)',
+        $st->([$A], 1, undef, 0, [0], 1), $B->can('STREAM_NOMATCH_TTL')->());
+
+    resolve('Deafheaven', 'Bomb EP', Qobuz => { script => [ [ scand('Bomb', 'single', 'Deafheaven') ] ] });
+    is('an EP review pays no second search',      scalar(queries()), 1);
+
+    # 1.0.6 (code review of 1.0.5, finding 6): A STAND-IN WON BELOW THE TOP SERVICE. Every case above
+    # is one service, so `$win` is 0 and the stand-in sits first in the raw list too; a `$standIn` read
+    # off the TOP service's list, or honoured only when `$win` is 0, passed all of them.
+    reset_svc();
+    resolve('@', 'Autosmile',
+        Aqobuz => { priority => 1, script => [ [], [] ] },
+        Btidal => { priority => 2, script => [ [ scand('Autosmile', 'single', '@') ], [] ] });
+    is('a LOWER service\'s stand-in is held a day too', ttl_written(), $UNVAL);
+    is('...it is the row',                        (cached_titles())[0], 'Autosmile');
+    # The figure `_streamTtl`'s note states (finding 2): both legs on both services, not two.
+    is('...and costs both legs on BOTH services (2 x N, not 2)', scalar(queries()), 4);
+    resolve('@', 'Autosmile',
+        Aspot  => { priority => 1, script => [ [], [] ], extra => { empty_unverified => 1 } },
+        Bqobuz => { priority => 2, script => [ [ scand('Autosmile', 'single', '@') ], [] ] });
+    is('a stand-in below an unverifiable empty answer: a day', ttl_written(), $UNVAL);
+    resolve('@', 'Autosmile',
+        Aqobuz => { priority => 1, script => [ [], [] ] },
+        Btidal => { priority => 2, script => [ [ scand('Autosmile', 'single', '@') ],
+                                                [ scand('Autosmile', 'album', '@') ] ] });
+    is('CONTROL: the lower service\'s album found by leg 2 keeps FOUND', ttl_written(), $FOUND);
+    is('...and takes the row',                    ($WROTE[-1]{items}[0] || {})->{_size}, 'album');
+
+    # 1.0.6 (finding 1): THE RETRY'S DEBUG LINE NAMES THE SHAPE THAT FIRED IT. It said "loose" for an
+    # exact single standing in for the album, which is the opposite of what it is.
+    my $why = $B->can('_retryReason');
+    is('_retryReason: nothing',                   $why->('Autosmile', []), 'no hit');
+    is('_retryReason: an exact single',           $why->('Autosmile', [ scand('Autosmile', 'single') ]),
+        '1 exact single(s) standing in for the album');
+    is('_retryReason: loose only (the 0.9.27 wording kept)',
+        $why->('Autosmile', [ scand('Autosmile (Live)', 'single'), scand('Autosmiles', 'album') ]),
+        '2 loose match(es)');
+    is('_retryReason: both',                      $why->('Autosmile', [ scand('Autosmile', 'single'),
+                                                                        scand('Autosmile (Live)', 'album') ]),
+        '1 exact single(s) standing in for the album + 1 loose match(es)');
+    my @lines;
+    {
+        no warnings 'redefine';
+        local *Plugins::PitchforkReviews::Browse::_verbose = sub { 1 };
+        local *Plugins::PitchforkReviews::Plugin::dbg      = sub { push @lines, $_[0] };
+        resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', 'single', '@') ], [] ] });
+    }
+    my ($line) = grep { /retrying on album/ } @lines;
+    ok('the live line says exact single, not loose',
+        scalar(defined $line && $line =~ /1 exact single\(s\) standing in/ && $line !~ /loose/));
+
+    # 1.0.7 (code review of 1.0.6, finding 3): a candidate stating no title is NOT loose — the same
+    # line `_wantsTitleRetry` draws. No live adapter sends one (all four set `_svctitle`).
+    is('_retryReason: an untitled candidate is not counted loose',
+        $why->('Autosmile', [ scand('Autosmile', 'single'), { name => '@ - ?', _size => 'album' } ]),
+        '1 exact single(s) standing in for the album + 1 untitled match(es)');
+    is('CONTROL: an empty title is untitled too',
+        $why->('Autosmile', [ scand('Autosmile (Live)', 'album'), { name => 'x', _svctitle => '' } ]),
+        '1 loose match(es) + 1 untitled match(es)');
+
+    # 1.0.7 (finding 7): with debug OFF the reason is never built — `_dbgv` gates only after its
+    # argument is evaluated, so the call site must gate. The retry itself still fires.
+    my $built = 0;
+    {
+        no warnings 'redefine';
+        my $real = $why;
+        local *Plugins::PitchforkReviews::Browse::_verbose     = sub { 0 };
+        local *Plugins::PitchforkReviews::Browse::_retryReason = sub { $built++; $real->(@_) };
+        @QUERIES = ();
+        resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', 'single', '@') ], [] ] });
+    }
+    is('debug off: the reason is not built', $built, 0);
+    is('...and the retry still ran (two legs)', scalar(@QUERIES), 2);
+
+    # Code review of 1.0.8, finding 2: the per-resolve line is gated the same way. It runs on
+    # every resolve (~180 per warm), and its `_matchExactness` + `size=` pieces were built and then
+    # discarded with debug off. CONTROL: with debug on it is built, and the row still matches.
+    for my $v (0, 1) {
+        my $ex = 0;
+        {
+            no warnings 'redefine';
+            my $real = $B->can('_matchExactness');
+            local *Plugins::PitchforkReviews::Browse::_verbose        = sub { $v };
+            local *Plugins::PitchforkReviews::Browse::_matchExactness = sub { $ex++; $real->(@_) };
+            local *Plugins::PitchforkReviews::Plugin::dbg             = sub { };
+            resolve('@', 'Autosmile', Qobuz => { script => [ [ scand('Autosmile', 'album', '@') ] ] });
+        }
+        is($v ? 'CONTROL: debug on, the resolve line is built' : 'debug off: the resolve line is not built',
+           $ex ? 1 : 0, $v);
+        is('...and the row still matched', (cached_titles())[0], 'Autosmile');
+    }
+}
+{
+    # 1.0.8 (code review of 1.0.7, finding 6): `_wantsTitleRetry` and `_retryReason` read ONE
+    # classification (`_leg1Shape`), so the debug line cannot describe a different shape from the one
+    # that fired the retry. Each case pins the retry decision, and every case that retries pins
+    # `_retryReason`'s wording too (code review of 1.0.8: the second check used to recompute
+    # `_wantsTitleRetry`'s own formula, so a `_retryReason` that drifted from it stayed green).
+    # `_retryReason` is only ever called on a retry, so a case that settles has no wording to pin.
+    print "5d3. _leg1Shape — the retry and its wording share one classification\n";
+    my ($want, $why) = ($B->can('_wantsTitleRetry'), $B->can('_retryReason'));
+    for my $c (
+        [ 'an exact album settles',              'Autosmile',    [ scand('Autosmile', 'album') ],          0 ],
+        [ 'an exact single stands in',           'Autosmile',    [ scand('Autosmile', 'single') ],         1,
+          '1 exact single(s) standing in for the album' ],
+        [ 'loose only retries',                  'Autosmile',    [ scand('Autosmile (Live)', 'album') ],   1,
+          '1 loose match(es)' ],
+        [ 'untitled only does not (no evidence)', 'Autosmile',   [ { name => 'x', _size => 'album' } ],    0 ],
+        [ 'a stand-in then the album settles',   'Autosmile',    [ scand('Autosmile', 'single'),
+                                                                   scand('Autosmile', 'album') ],          0 ],
+        [ 'loose + untitled retries',            'Autosmile',    [ scand('Autosmiles', 'album'), { name => 'x' } ], 1,
+          '1 loose match(es) + 1 untitled match(es)' ],
+        [ 'a stand-in + loose + untitled retries', 'Autosmile',  [ scand('Autosmile', 'single'),
+                                                                   scand('Autosmile (Live)', 'album'), { name => 'x' } ], 1,
+          '1 exact single(s) standing in for the album + 1 loose match(es) + 1 untitled match(es)' ],
+        [ 'an unknown-size exact settles',       'Autosmile',    [ scand('Autosmile') ],                   0 ],
+        [ 'an EP review: an exact single settles', 'Autosmile EP', [ scand('Autosmile', 'single') ],       0 ],
+    ) {
+        my ($label, $album, $res, $exp, $words) = @$c;
+        is("retry: $label", $want->($album, $res), $exp);
+        is("...and _retryReason words that shape", $why->($album, $res), $words) if $exp;
+    }
+
+    # 1.0.8 (finding 3): a SELF-TITLED review runs no title leg — the artist search already was that
+    # search — so a stand-in single there costs ONE search, and is still held a day, not thirty.
+    my $UNVAL = $B->can('STREAM_UNVALIDATED_TTL')->();
+    resolve('Weezer', 'Weezer', Qobuz => { script => [ [ scand('Weezer', 'single', 'Weezer') ], [] ] });
+    is('self-titled stand-in: one query, no title leg', scalar(@QUERIES), 1);
+    is('...still held UNVALIDATED (re-checked daily)',  ttl_written(), $UNVAL);
+}
+{
+    # 1.0.6 (code review of 1.0.5, finding 5): `_reviewIsEp` and `_stripFmt` must agree on what a
+    # trailing EP is. `_stripFmt` is a FLEET matcher sub (pinned in matcher_sync_check.py), so
+    # `_reviewIsEp` cannot share its code; the agreement is pinned here instead. If either learns a
+    # spelling the other does not, an EP review is folded to match its EP but judged as an album.
+    print "5d2. _reviewIsEp agrees with _stripFmt on every spelling\n";
+    my ($isEp, $norm, $strip) = map { $B->can($_) } qw(_reviewIsEp _norm _stripFmt);
+    for my $t ('Foo EP', 'Foo - EP', 'Foo-EP', 'Foo ep.', 'Foo E.P.', 'Foo (EP)', 'Foo LP', 'Foo',
+               'EP', 'EP2', 'Deep', 'Foo Sweep') {
+        my $n = $norm->($t);
+        my $s = $strip->($n);
+        my $foldsEp = ($s ne $n && $n =~ /ep$/) ? 1 : 0;
+        is("'$t': _reviewIsEp = _stripFmt folds an EP", $isEp->($t), $foldsEp);
+    }
+}
+{
+    print "5e. the offer — the other size is another release\n";
+    my $alts = $B->can('_releaseAlts');
+    my $res  = sub { { items => [ map { { %$_, _svc => 'Qobuz' } } @_ ] } };
+
+    my @a = $alts->(scand($TROYE, 'album'), $res->(scand($TROYE, 'album'), scand($TROYE, 'single')));
+    is('Troye: the single is offered under the album', scalar(@a), 1);
+    is('...it is the single',                     $a[0]{_size}, 'single');
+    is('...tagged with the size that sets it apart', $a[0]{_altsize}, 'single');
+    is('...still a release alt',                  $a[0]{_altkind}, 'release');
+
+    @a = $alts->(scand('Bomb', 'single'), $res->(scand('Bomb', 'single'), scand('Bomb', 'album')));
+    is('the other direction: the album offered under a single-sized row', ($a[0] || {})->{_altsize}, 'album');
+
+    @a = $alts->(scand($TROYE, 'album'), $res->(scand($TROYE, 'album'), scand("$TROYE (Deluxe Edition)", 'album')));
+    is('CONTROL: editions of one size still collapse', scalar(@a), 0);
+
+    @a = $alts->(scand($TROYE, 'album'), $res->(scand($TROYE, 'album'), scand($TROYE)));
+    is('CONTROL: an unstated size offers nothing new (0.9.27 behaviour)', scalar(@a), 0);
+    @a = $alts->(scand($TROYE), $res->(scand($TROYE), scand($TROYE, 'single')));
+    is('CONTROL: ...nor does an unstated primary', scalar(@a), 0);
+
+    @a = $alts->(scand($TROYE, 'album'), $res->(scand($TROYE, 'album'), scand($TROYE, 'single'),
+                                                 scand("$TROYE (Remix)", 'single')));
+    is('a size alt and a title alt together',     scalar(@a), 2);
+    ok('...only the size alt carries _altsize',   defined $a[0]{_altsize} && !exists $a[1]{_altsize});
+
+    @a = $alts->(cand($ALBUM), $res->(cand($ALBUM), { %{ cand($SINGLE) }, _size => 'single' }));
+    ok('CONTROL: a differently-titled alt is not tagged with a size', !exists $a[0]{_altsize});
+}
+{
+    print "5f. wiring — _resolveSection hands the offer to the row\n";
+    my $it = { artist => 'Troye Sivan', album => $TROYE, date => '2026-10-09T04:00:00.000Z' };
+    {
+        no warnings 'redefine';
+        local *Plugins::PitchforkReviews::Browse::_findPlayableReview = sub {
+            $_[1]->({ items => [ map { { %$_, _svc => 'Qobuz' } } scand($TROYE, 'album'), scand($TROYE, 'single') ] });
+        };
+        $B->can('_resolveSection')->(undef, [ $it ], sub {}, 10, 'view');
+    }
+    is('the row plays the album',                 ($it->{_album} || {})->{_size}, 'album');
+    is('...and its drill-in offers the single',   (($it->{_alt} || [])->[0] || {})->{_altsize}, 'single');
+}
+{
+    print "5g. every adapter stamps _size from the service's own album hash\n";
+    no warnings 'redefine', 'once';
+    my $collected;
+    my $grab = sub { $collected = $_[0] };
+    my $first = sub { ((ref $collected eq 'ARRAY' ? $collected : [])->[0] || {})->{_size} // 'undef' };
+    my @args = ('Troye Sivan', 'troye sivan', $B->can('_norm')->($TROYE));
+    {
+        local *Plugins::Qobuz::Plugin::getAPIHandler = sub { bless {}, 'T::QobuzAPI5' };
+        local *T::QobuzAPI5::search = sub { $_[1]->({ albums => { items => [
+            { id => 'q1', title => $TROYE, artist => { name => 'Troye Sivan' }, tracks_count => 1, duration => 200 } ] } }) };
+        local *Plugins::Qobuz::Plugin::_albumItem = sub { { name => 'x', url => sub {} } };
+        $B->can('_searchQobuz')->(undef, @args, 'Qobuz', $grab, $TROYE);
+        is('Qobuz: tracks_count + duration',      $first->(), 'single');
+    }
+    {
+        local *Plugins::TIDAL::Plugin::getAPIHandler = sub { bless {}, 'T::TidalAPI5' };
+        local *T::TidalAPI5::search = sub { $_[1]->([
+            { id => 't1', title => $TROYE, artist => { name => 'Troye Sivan' }, numberOfTracks => 12, duration => 2556 } ]) };
+        local *Plugins::TIDAL::Plugin::_renderAlbum = sub { { name => 'x', url => sub {} } };
+        $B->can('_searchTidal')->(undef, @args, 'Tidal', $grab, $TROYE);
+        is('TIDAL: numberOfTracks',               $first->(), 'album');
+    }
+    {
+        local *Plugins::Deezer::Plugin::getAPIHandler = sub { bless {}, 'T::DeezerAPI5' };
+        local *T::DeezerAPI5::search = sub { $_[1]->([
+            { id => 'd1', title => $TROYE, artist => { name => 'Troye Sivan' }, nb_tracks => 5, record_type => 'single' } ]) };
+        local *Plugins::Deezer::Plugin::_renderAlbum = sub { { name => 'x', url => sub {} } };
+        $B->can('_searchDeezer')->(undef, @args, 'Deezer', $grab, $TROYE);
+        is('Deezer: nb_tracks',                   $first->(), 'ep');
+    }
+    {
+        local *Plugins::Spotty::Plugin::getAPIHandler = sub { bless {}, 'T::SpottyAPI5' };
+        local *Plugins::Spotty::API::hasError429 = sub { 0 };
+        local *T::SpottyAPI5::search = sub { $_[1]->([
+            { id => 's1', name => $TROYE, artist => 'Troye Sivan', album_type => 'album', total_tracks => 12 } ]) };
+        local *Plugins::Spotty::OPML::_albumItem = sub { { name => 'x', url => sub {} } };
+        $B->can('_searchSpotify')->(undef, @args, 'Spotify', $grab, $TROYE);
+        is('Spotify: through _spotifySizeView',   $first->(), 'album');
+    }
+    ok('a correctness bump retired the :27: answers (they hold no _size)',
+       $B->can('STREAM_KEY_VERSION')->() >= 28);
+}
+{
+    print "5h. the dedupe — a single and its album render IDENTICALLY on Qobuz\n";
+    # Qobuz's `_albumItem` labels from artist + title + year, so the Aug single and the Oct album
+    # are the same row to a display-text key. Found by 5c on its first run: the album was being
+    # discarded here, before any ranking ran.
+    my $d = sub { scalar @{ $B->can('_dedupeStreamItems')->([ map { { %$_, _svc => 'Qobuz', line2 => 'Troye Sivan (2026)' } } @_ ]) } };
+    is('same label, different sizes: both kept',  $d->(scand($TROYE, 'single'), scand($TROYE, 'album')), 2);
+    is('same label, same size: one (the duplicate the dedupe exists for)',
+                                                  $d->(scand($TROYE, 'album'), scand($TROYE, 'album')), 1);
+    is('CONTROL: sizes unstated collapse exactly as before', $d->(scand($TROYE), scand($TROYE)), 1);
 }
 
 # =============================================================================

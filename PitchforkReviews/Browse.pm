@@ -203,7 +203,13 @@ use constant STREAM_KEY_PREFIX       => 'pfr:stream:';
 # the whole store through a cold warm again; what keeps that from re-pinning rows is the same
 # build's `empty_unverified` cap and the 429 back-off, not a slow warm (rejected — see
 # PACED_WARM_GAP).
-use constant STREAM_KEY_VERSION      => 27;
+#
+# :27: -> :28: (1.0.3). A CORRECTNESS BUMP, the 0.9.27 class. Which release takes the row changed
+# (a single-sized exact title no longer beats an album-sized one — see _rowPick), and every
+# matched item now carries `_size`, which nothing stored under :27: has. So a :27: entry can name
+# the wrong release (Troye Sivan's *She's the Best* single, pinned 30 days) and cannot offer the
+# other one. The store goes through one cold warm.
+use constant STREAM_KEY_VERSION      => 28;
 
 # How long a coalescing slot may be joined before it is assumed wedged (see
 # _findPlayable). Comfortably past the worst honest resolve — four serial
@@ -248,7 +254,7 @@ use constant STREAM_INCONCLUSIVE_TTL => 3600;        # couldn't query a service 
 # Why a day and not STREAM_INCONCLUSIVE_TTL's hour: an hour makes every list open after the
 # first re-resolve the album, and the shape that lands here is a service that HUNG — so each
 # retry costs a fresh STREAM_SVC_TIMEOUT against BUILD_DEADLINE, on every open, for as long as
-# that service stays slow. A day bounds the exposure to the daily warm, which re-resolves any
+# that service stays slow. A day bounds the exposure to the warm, which re-resolves any
 # expired entry (see the pump in _resolveSection) and validates it properly the moment the
 # service answers.
 use constant STREAM_UNVALIDATED_TTL  => 1 * 86400;   # matched, but the checking leg never answered
@@ -393,8 +399,13 @@ use constant BNM_TILE        => 'plugins/PitchforkReviews/html/images/menu-best-
 use constant REVIEWS_TILE    => 'plugins/PitchforkReviews/html/images/menu-latest-reviews.png';           # branded section cover
 use constant HSA_TILE        => 'plugins/PitchforkReviews/html/images/menu-high-scoring-albums.png';      # branded section cover
 use constant YEAR_TILE       => 'plugins/PitchforkReviews/html/images/menu-best-albums-of-the-year.png';  # branded section cover
-use constant LOGO_ICON       => 'plugins/PitchforkReviews/html/images/PitchforkReviewsIcon.png';          # Pitchfork round mark (full-colour raster) — marks the "Read the full review" link
-use constant HEADER_ICON     => 'plugins/PitchforkReviews/html/images/PitchforkReviewsIcon_svg.png';      # divider/header icon — MUST be the `_svg.png` Material-recolour form: Material renders an icon on a header-basic divider ONLY for `_svg.png`/`_MTL_*` icons, NOT a plain .png (verified vs LBF, whose dividers use its _svg.png)
+use constant LOGO_ICON       => 'plugins/PitchforkReviews/html/images/PitchforkReviewsIconMono_svg.png';  # Pitchfork round mark on the "Read the full review" link — the `_svg.png` form so Material draws it single-colour like every other mark in the views (1.0.10); the web skins draw this raster, which is the full-colour PNG byte for byte
+use constant HEADER_ICON     => 'plugins/PitchforkReviews/html/images/PitchforkReviewsIconMono_svg.png';  # divider/header icon — MUST be the `_svg.png` Material-recolour form: Material renders an icon on a header-basic divider ONLY for `_svg.png`/`_MTL_*` icons, NOT a plain .png (verified vs LBF, whose dividers use its _svg.png)
+# THE MARK'S FILE NAME IS ITS CACHE KEY (1.0.11). Material serves the `.svg` beside an `_svg.png` for 31 days
+# under a URL that changes only with MATERIAL's version, so changed art under an old name stays invisible in
+# every browser that saw the old file. New art = a new file name, here, in HomeExtras::ICON and install.xml.
+# The pre-1.0.11 pair (PitchforkReviewsIcon + _svg.png / .svg) stays, single-colour, for Material home pins
+# that stored that path (browse-functions.js keeps a pinned item's `svg`).
 # THE OLD WEB SKINS (Default / Classic) — see _webify. A divider there is a styled
 # heading (bold Pitchfork-red text over a rule in the same red), kept on ONE line because the skins run a
 # textarea's name through html_line_break. And the settings page must be linked
@@ -643,7 +654,7 @@ sub _viewYear {
         # AND REPAIR THE PREF, so `year_last` always names the year every surface is
         # actually showing. Leaving it stale kept a value nothing could ever open —
         # which the warm then treated as a year worth pre-resolving, re-running the
-        # full candidate-slug sweep (two ~1.7MB article fetches) on every tick.
+        # year's lookup (since 1.0.13 a sitemap read, then up to two ~1.7MB pages) on every tick.
         $prefs->set('year_last', $latest);
         return $cb->($latest);
     });
@@ -890,8 +901,8 @@ sub yearPicker {
 #
 # The per-item streaming resolve is pre-warmed by Plugin's background warm
 # (warmCache, below), so on a warm cache this build is all cache hits and
-# returns immediately — the home carousel never has to wait out an 18s live
-# resolve. On a cold cache (fresh install / first tick not yet run) it still
+# returns immediately — the home carousel never has to wait out a live
+# resolve to BUILD_DEADLINE. On a cold cache (fresh install / first tick not yet run) it still
 # resolves during the build, degrading to the browse-list behaviour.
 # ---------------------------------------------------------------------------
 sub homeReviews {
@@ -1004,17 +1015,18 @@ sub _setHomeYearTitle {
 }
 
 # ---------------------------------------------------------------------------
-# Background warm: pre-resolve the Latest Reviews + Best New Music listings to
-# streaming so the Material home shelves (and the browse lists) open instantly
-# instead of running an up-to-18s resolve live on the home carousel — which
-# Material can time out waiting for, leaving the shelf empty/hung (the reason
-# the sibling ListenBrainz plugin never resolves inside its home feeds either).
-# Scheduled by Plugin::postinitPlugin shortly after startup, then daily, and
-# deferred while a library scan runs. Cheap on the daily tick: _findPlayable
-# matches are cached (7d found), so real work only happens for reviews that are
-# new since the last run. Needs a connected player for the streaming-service API
-# context; a quiet no-op (resolution deferred to first open) when none is
-# connected.
+# Background warm: pre-resolve the four lists (Best New Music, High Scoring Albums,
+# Latest Reviews, the newest Best Albums of the Year) to streaming so the Material
+# home shelves (and the browse lists) open instantly instead of running a live
+# resolve on the home carousel — which Material can time out waiting for, leaving
+# the shelf empty/hung (the reason the sibling ListenBrainz plugin never resolves
+# inside its home feeds either). Scheduled by Plugin::postinitPlugin shortly after
+# startup, then every WARM_INTERVAL (3h), and deferred while a library scan runs.
+# Cheap on a warm store: _findPlayable matches are held (STREAM_FOUND_TTL, 30d), so
+# real work only happens for reviews that are new since the last run. Needs a
+# connected player for the streaming-service API context; with none it returns
+# false and _warmTick retries, backing off from WARM_PLAYER_RETRY (20s) by doubling
+# to WARM_RETRY_MAX (300s) — Plugin::_warmRetryDelay.
 # ---------------------------------------------------------------------------
 
 # The warm's own resolve deadline (see the note in warmCache). Declared here
@@ -1097,7 +1109,8 @@ sub warmCache {
     # ONLY THE THREE FEEDS GATE THE RESOLVE PHASE — the year does NOT, and that
     # asymmetry was found by the yield test rather than reasoned out in advance. The
     # year is the one fetch that is not a single GET: `_viewYear` probes for the newest
-    # published list (several candidate slugs on a cold server) and only then asks for
+    # published list (on a cold server a sitemap read plus a page per year probed, 1.0.13)
+    # and only then asks for
     # the list itself. Gating on all four made the three sections a user opens first
     # wait behind the slowest, least-urgent one. It is also the LAST stage, so waiting
     # for it up front buys nothing at all.
@@ -1247,8 +1260,9 @@ sub warmCache {
         # and a browse landing mid-warm ran its own searches on top.
         # Stretching the warm from seconds to a five-minute prefetch
         # turned that overlap from a rarity into the normal case.
-        # ISSUED FIRST, COLLECTED LAST. Two chained requests, unlike the other three —
-        # identify the year, then ask for its list — so it gets the head start, and it
+        # ISSUED FIRST, COLLECTED LAST. Chained requests, unlike the other three —
+        # identify the year, then ask for its list, each a sitemap read then the page
+        # (1.0.13) — so it gets the head start, and it
         # is picked up by $yearStep after the feeds rather than gating them.
         _viewYear(sub {
             $year = shift;
@@ -1752,6 +1766,46 @@ sub _extid {
     return defined $id && length $id ? "$pfx:album:$id" : "$pfx:";
 }
 
+# The word a size-only release alt carries on line2 (1.0.3, `_altsize` from _releaseAlts).
+my %ALT_SIZE_TOKEN = (single => 'PLUGIN_PITCHFORKREVIEWS_SIZE_SINGLE',
+                      ep     => 'PLUGIN_PITCHFORKREVIEWS_SIZE_EP',
+                      album  => 'PLUGIN_PITCHFORKREVIEWS_SIZE_ALBUM');
+
+# line2 with the release's size word on the end — "<line2> · Single". ONE builder for the two rows
+# that carry it, the size-offered alt (_attachReviewLink) and reviewDetail's same-titled pair
+# (_sizeLabelSameTitled), so they can never word one release differently (1.0.8, code review of
+# 1.0.7). undef when the size has no word, so a caller can tell "nothing to add". An empty line2
+# gets the word alone, never a leading " · " — no live row has one (Deezer's `_renderAlbum` sets
+# line2 to the artist name, and a row only survives `_albumMatches` with an artist), but a renderer
+# that leaves it unset must not produce a subtitle that starts with a dot.
+sub _sizeLine2 {
+    my ($client, $line2, $size) = @_;
+    my $tok = defined $size ? $ALT_SIZE_TOKEN{$size} : undef;
+    return undef unless $tok;
+    return join(" \x{b7} ", grep { defined && length } $line2, cstring($client, $tok));
+}
+
+# THE SAME WORD ON reviewDetail's STREAMING LIST (1.0.7, code review of 1.0.6 finding 1). Since
+# 1.0.3 `_dedupeStreamItems` keeps a single and its album that render identically (Qobuz labels
+# from artist + title + year), and reviewDetail lists every real match, so the pair showed as two
+# identical rows. The 1.0.3 entry ruled this out because reviewDetail "is reached only by an
+# unmatched row" — but that is unmatched AT RENDER: a row whose resolve runs past BUILD_DEADLINE
+# (any cold warm) draws unmatched, and its detail page resolves and lists the pair. So a row whose
+# label another row on the same service shares gets its size on line2 — only then, so an ordinary
+# list reads as before; on line2, never the label (the LL door, as for the alts). A COPY of each
+# row, never the node the resolver cached. A row of unknown size gets no word: the dedupe key
+# carries the size, so any pair it kept differs there, and one stated size is enough to tell them apart.
+# "Shares a label" is `_streamLabelKey`, the same key the dedupe uses minus the size (1.0.8).
+sub _sizeLabelSameTitled {
+    my ($client, $items) = @_;
+    my %n;
+    $n{ _streamLabelKey($_) }++ for @$items;
+    return map {
+        my $l2 = $n{ _streamLabelKey($_) } > 1 ? _sizeLine2($client, $_->{line2}, $_->{_size}) : undef;
+        defined $l2 ? { %$_, line2 => $l2 } : $_
+    } @$items;
+}
+
 # Wrap a matched album node's tracklist coderef so drilling into the album shows the
 # review — capsule, then the "Read the full review" link — above the tracks, WITHOUT
 # losing playability: the row stays a `type => 'playlist'` node (Play/Add from the list
@@ -1760,8 +1814,11 @@ sub _extid {
 # concern.
 #
 # The CAPSULE is here because `reviewDetail` — the only other place it lives — is
-# reachable ONLY by an UNMATCHED row, so the better a review resolved, the less of it
-# you could read: a matched album drilled straight into the tracklist. The row's own
+# reached only by a row DRAWN unmatched, so the better a review resolved, the less of it
+# you could read: a matched album drilled straight into the tracklist. (Drawn unmatched is
+# not the same as unmatched: a row past the render deadline resolves later, and its detail
+# page then lists the matches — the 1.0.6 code review, which is why `_sizeLabelSameTitled`
+# exists.) The row's own
 # line2 carries a copy, but truncated to ROW_CAPSULE_MAX.
 #
 # The Pitchfork GENRE is deliberately NOT injected here (`reviewDetail` does show it).
@@ -1799,7 +1856,8 @@ sub _attachReviewLink {
     # so without this the second album would be unreachable from a browse list
     # entirely: a matched row's drill-in is the matched album's TRACKLIST, not the
     # detail page, so `reviewDetail` (which does show every side) is only ever reached
-    # by rows that DIDN'T match. Each alt is a genuine service album node, so it stays
+    # by rows DRAWN unmatched (which includes a row matched after the render deadline).
+    # Each alt is a genuine service album node, so it stays
     # playable in its own right and drills into its own tracks.
     #
     # Labelled with PITCHFORK's side title, not the service's: the point of the row is
@@ -1822,6 +1880,13 @@ sub _attachReviewLink {
         $a{line1} = $lbl;
         $a{line2} = cstring($client, $rel ? 'PLUGIN_PITCHFORKREVIEWS_ALSO_RELEASED'
                                           : 'PLUGIN_PITCHFORKREVIEWS_ALSO_REVIEWED');
+        # A release offered only because of its SIZE has the same title as the row above it
+        # (1.0.3, `_altsize` — see _releaseAlts), so say which one it is. On line2, never the
+        # label: a Spotify alt is `native_favurl`, and ListenLater stores its LABEL as the title.
+        if ($rel) {
+            my $l2 = _sizeLine2($client, $a{line2}, $a{_altsize});
+            $a{line2} = $l2 if defined $l2;
+        }
         $a{image} = _fitCover($a{_cover} || $a{image}) || DIVIDER_ICON;
         my $extid = $a{extid} // _extid($alt);
         $a{extid} = $extid if defined $extid;
@@ -1960,7 +2025,7 @@ sub reviewDetail {
         # passes a literal []) — i.e. the header was drawn over the very placeholder
         # it was written to suppress. `_svc` is the field that marks a genuine
         # service node (_rebuildStreamItems keys the cache round-trip on it).
-        my @stream = grep { ref $_ eq 'HASH' && $_->{_svc} } @$streamItems;
+        my @stream = _sizeLabelSameTitled($client, [ grep { ref $_ eq 'HASH' && $_->{_svc} } @$streamItems ]);
         push @rows, _sectionHeader($client, cstring($client, 'PLUGIN_PITCHFORKREVIEWS_SECTION_STREAMING'), $headers, \@stream, 1),
                     @stream
             if @stream;
@@ -3183,12 +3248,123 @@ sub _exactFolded {
     return _releaseKey($svc) eq $a ? 1 : 0;
 }
 
+# WHAT SIZE OF RELEASE a service candidate is: 'album', 'ep', 'single' or undef (unknown) — 1.0.3.
+# PORTED FROM DISCOGRAPHY (`Sources.pm` _candSize / _sizeFromCounts), byte-identical, so the two
+# plugins classify one record the same way. It is the Qobuz plugin's own rule for its artist pages:
+# 30+ minutes or more than 6 tracks is an album, under 4 tracks a single, anything between an EP.
+# Counts first (Qobuz tracks_count, TIDAL numberOfTracks, Deezer nb_tracks; durations in seconds);
+# a stated type only when there are no counts (TIDAL `type`, Deezer `record_type`). Qobuz's own
+# `release_type` is NOT read — Discography 0.46.8 found it unreliable. Spotify carries neither
+# shape and is mapped first (_spotifySizeView). Not a matcher sub, so no fleet sync obligation.
+#
+# DURATION IS LOAD-BEARING, measured on the live feed 2026-10-21: SML's *Spontaneous Music Live*
+# (2 tracks, 48 min) and Oren Ambarchi's *Cooked* (2 tracks, 43 min) are albums, and a count-only
+# rule calls them singles. Deezer's search rows carry no duration, so there a 1-3 track record of
+# any length reads `single`. On an album review that costs one extra title search per resolve, a
+# one-day hold instead of thirty when it still wins the row (`_singleStandIn`), an extra row offered,
+# and, when a same-titled album-sized release is also a candidate, the row itself: `_rowPick` plays
+# that release instead. Stated residual, ledger `## Status: 1.0.3`; none seen, and the rig has no Deezer.
+#
+# WHAT IT IS FOR, AND WHAT IT IS NOT. It decides what to OFFER and, between two candidates with the
+# SAME title, which one the row plays. It never drops a candidate (the 0.9.27 decision: ledger B,
+# `PFR will NOT get LBF's _candReleaseType`). Unknown stays unknown and changes nothing.
+sub _candSize {
+    my ($album) = @_;
+    return undef unless ref $album eq 'HASH';
+    my ($tracks) = grep { defined && !ref && /^\d+$/ }
+                   map { $album->{$_} } qw(tracks_count numberOfTracks nb_tracks);
+    my $dur = $album->{duration};
+    $dur = undef unless defined $dur && !ref $dur && $dur =~ /^\d+(?:\.\d+)?$/;
+    return _sizeFromCounts($tracks, $dur) if $tracks;
+    my $type = lc($album->{record_type} // $album->{type} // '');
+    return 'album'  if $type eq 'album' || $type eq 'compile';
+    return 'ep'     if $type eq 'ep';
+    return 'single' if $type eq 'single';
+    return undef;
+}
+
+sub _sizeFromCounts {
+    my ($tracks, $dur) = @_;
+    return 'album'  if ($dur && $dur >= 1800) || $tracks > 6;
+    return 'single' if $tracks < 4;
+    return 'ep';
+}
+
+# Spotify's album hash in the words _candSize reads — Discography's `_spotifyAlbum`, size half
+# only, so _candSize stays identical for every other service. Spotty's normalize() keeps
+# `album_type` and `total_tracks` (verified in the ListenBrainz repo,
+# docs/spotify-spotty-adapter-pr17.md). Spotify has no duration and no EP class (EPs are filed
+# `single`), so an album/compilation is taken at its word and a `single` is sized by its count.
+sub _spotifySizeView {
+    my ($al) = @_;
+    return undef unless ref $al eq 'HASH';
+    my $type = lc($al->{album_type} // '');
+    return { record_type => 'album' } if $type eq 'album' || $type eq 'compilation';
+    return { tracks_count => $al->{total_tracks} }
+        if $type eq 'single' && defined $al->{total_tracks} && !ref $al->{total_tracks}
+        && $al->{total_tracks} =~ /^\d+$/;
+    return {};
+}
+
+# PITCHFORK SAYS "EP" WHEN IT REVIEWS ONE, and that is the only thing it says about format.
+# Measured 2026-10-21 on four review pages: no format field anywhere in the Verso state; every
+# review PFR reads is filed under "Albums" (`isTrackReview` false — singles are reviewed under
+# Tracks, which PFR never fetches), and an EP is marked only by the word after the italics,
+# `<em>Title</em> EP`, which reaches us as a trailing " EP" on the album title (the same suffix
+# `_stripFmt` folds away to make the match work). So a review is of an ALBUM unless it says EP.
+#
+# Why it matters here: a 3-track EP is single-sized by the counts (Deafheaven, 3 tracks / 23 min),
+# so an EP review must not have its single-sized match demoted or re-searched on that account.
+sub _reviewIsEp {
+    my ($album) = @_;
+    return 0 unless defined $album && !ref $album;
+    return _norm($album) =~ /\sep$/ ? 1 : 0;
+}
+
+# A SINGLE STANDING IN FOR THE ALBUM: an exact-titled candidate that is single-sized, on a review
+# that does not say EP. ONE predicate, read by every place that acts on that shape — `_rowPick`
+# passes over it, `_wantsTitleRetry` searches past it, and `$resolve` holds a row it still won for
+# STREAM_UNVALIDATED_TTL rather than STREAM_FOUND_TTL. They were two hand-kept copies until the third
+# reader arrived; the `$finish` merge proof depends on all of them agreeing. Cheapest test first:
+# most candidates are not single-sized, and those never reach the two `_norm` calls.
+sub _singleStandIn {
+    my ($album, $it) = @_;
+    return 0 unless ref $it eq 'HASH' && ($it->{_size} // '') eq 'single';
+    return 0 unless _exactFolded($album, $it);
+    return _reviewIsEp($album) ? 0 : 1;
+}
+
+# WHICH CANDIDATE THE ROW PLAYS, as an index into `$items` (1.0.3; 0.9.27's promotion widened).
+#
+# 0.9.27: an EXACT title beats a loose one (Interpol's album over *…/See Out Loud*). That cannot
+# split two releases with the SAME title, and the live feed has two (2026-10-21, 2 of 68 Qobuz
+# rows): *Troye Sivan — She's the Best* and *@ — Autosmile*, each a 1-track title-track single
+# AND the 11-12 track album. Both exact, so service order decided, and the single won.
+#
+# So among the exact candidates the first one that is NOT single-sized takes the row — unless
+# the review says EP (_reviewIsEp). Grounded in Pitchfork's own filing rather than a guess: an
+# Albums review is never of a single. Unknown size counts as not-single (no evidence is not
+# evidence), so a service that states no counts behaves exactly as 0.9.27 did. With no exact
+# candidate nothing moves, as before. The single is not lost: _releaseAlts offers it.
+sub _rowPick {
+    my ($album, $items) = @_;
+    return 0 unless ref $items eq 'ARRAY' && @$items;
+    my @ex = grep { _exactFolded($album, $items->[$_]) } 0 .. $#$items;
+    return 0 unless @ex;
+    for my $i (@ex) {
+        return $i unless _singleStandIn($album, $items->[$i]);
+    }
+    return $ex[0];
+}
+
 # Is a second search on the ALBUM TITLE worth spending, given what the artist leg returned?
 #
-# Two shapes qualify, and only two:
+# Three shapes qualify, and only three (the third is 1.0.3's, below):
 #   * NOTHING came back — the 0.7.12 recall case, unchanged ("Leo" buries "Cicada Burnt").
 #   * Something came back, at least one candidate STATES a title, and none of them is
-#     folded-exact — the 0.9.27 case (a like-named single standing in for the album).
+#     folded-exact — the 0.9.27 LOOSE case (Interpol's *This Mirror…/See Out Loud*: a release
+#     whose title only resembles the album's).
+#   * Every exact candidate is a single STANDING IN for the album (see A THIRD SHAPE).
 #
 # "NO EVIDENCE" IS NOT "NOT EXACT", and collapsing the two is the mistake `_matchExactness`
 # was explicitly written to avoid (it reports `exactness=none` separately from `loose` for
@@ -3196,17 +3372,60 @@ sub _exactFolded {
 # retrying on that would spend a full STREAM_SVC_TIMEOUT to learn nothing, on every album,
 # and it is exactly the shape a stubbed or future adapter presents. So the retry needs
 # POSITIVE evidence of looseness, not merely the absence of evidence of exactness.
+#
+# A THIRD SHAPE (1.0.3): every exact candidate is SINGLE-SIZED and the review does not say EP.
+# The field case is *@ — Autosmile* (17 Oct 2026): Qobuz's artist search returned the 1-track
+# title-track single and not the album (Qobuz has since fixed its "@" search), the single was
+# exact, so the title leg — which DID return the album, first — never ran, and the single was
+# pinned for STREAM_FOUND_TTL. An Albums review is never of a single (see _reviewIsEp), so an
+# exact single is positive evidence that the album is missing, not that it was found. Cost: one
+# search, only on such rows — none of the 68 live Qobuz rows on 2026-10-21 once Qobuz's own fix
+# is counted. Unknown size is not single, so a service stating no counts never pays it. Size, not
+# `_matchExactness` — the widening declined in 0.9.29 is a different one and stays declined.
+# When the title leg finds no album either, the single still plays — and is held one day, not
+# thirty (`_streamTtl`'s stand-in branch), so the album is picked up once the service carries it.
 sub _wantsTitleRetry {
     my ($album, $res) = @_;
     return 0 unless defined $res && ref $res eq 'ARRAY';
     return 1 unless @$res;                                    # nothing found at all
-    my $stated = 0;
-    for my $it (@$res) {
-        return 0 if _exactFolded($album, $it);                # one exact is enough to settle
-        $stated++ if ref $it eq 'HASH' && defined $it->{_svctitle}
-                  && !ref $it->{_svctitle} && length $it->{_svctitle};
+    my $s = _leg1Shape($album, $res);
+    return 0 if $s->{settled};
+    return ($s->{stand} || $s->{loose}) ? 1 : 0;              # positive evidence, never untitled alone
+}
+
+# WHAT THE ARTIST LEG HELD, counted once, for the two readers that act on it (1.0.8, code review of
+# 1.0.7): `_wantsTitleRetry` decides on it and `_retryReason` words it, so the debug line can never
+# describe a different classification from the one that fired the retry — the 1.0.6 "loose" mislabel
+# class. Each candidate is exactly one of:
+#   untitled — states no title: no evidence either way (`_exactFolded` is 0 on it too)
+#   settled  — folded-exact and not a stand-in: the leg found the record, stop (returns at once)
+#   stand    — an exact single standing in for the album (`_singleStandIn`)
+#   loose    — titled, not exact
+sub _leg1Shape {
+    my ($album, $res) = @_;
+    my %s = (settled => 0, stand => 0, loose => 0, untitled => 0);
+    for my $it (@{ ref $res eq 'ARRAY' ? $res : [] }) {
+        my $t = ref $it eq 'HASH' ? $it->{_svctitle} : undef;
+        if    (!defined $t || ref $t || !length $t) { $s{untitled}++ }
+        elsif (_singleStandIn($album, $it))         { $s{stand}++ }
+        elsif (_exactFolded($album, $it))           { return { %s, settled => 1 } }
+        else                                        { $s{loose}++ }
     }
-    return $stated ? 1 : 0;
+    return \%s;
+}
+
+# What the artist leg held when `_wantsTitleRetry` fired, in the words the debug line uses: the
+# shapes `_leg1Shape` counts. Only reached on a retry with debug on (the call site gates it on
+# `_verbose`, since `_dbgv`'s own gate runs after its argument is built), and only for that line.
+# A candidate that states no title is "untitled", not loose — no evidence is not evidence. Every live
+# adapter states one, so it is a stub's shape today.
+sub _retryReason {
+    my ($album, $leg1) = @_;
+    return 'no hit' unless ref $leg1 eq 'ARRAY' && @$leg1;
+    my $s = _leg1Shape($album, $leg1);
+    return join(' + ', ($s->{stand}    ? "$s->{stand} exact single(s) standing in for the album" : ()),
+                       ($s->{loose}    ? "$s->{loose} loose match(es)"                          : ()),
+                       ($s->{untitled} ? "$s->{untitled} untitled match(es)"                    : ()));
 }
 
 # Real service matches out of a _findPlayable answer. _streamResult NEVER returns an
@@ -3227,8 +3446,8 @@ use constant ALT_RELEASE_MAX => 2;
 # The ranking above decides what the row plays, and it has to — Play/Add act on the list row
 # without anyone drilling in. But no ranking is right every time, and until now a MATCHED row
 # had no escape at all: it drills into the matched album's tracklist, so `reviewDetail` (with
-# its Refresh row, and the full candidate list) is reachable ONLY from a row that did not
-# match. A wrong match was silent and pinned for STREAM_FOUND_TTL.
+# its Refresh row, and the full candidate list) is reachable only from a row DRAWN unmatched
+# (a row matched after the render deadline included). A wrong match was silent and pinned for STREAM_FOUND_TTL.
 #
 # WHY NOT A RELEASE-TYPE FILTER, which is what the sibling plugin does (LBF 0.9.89 drops
 # single-typed candidates for a non-single release). LBF can, because MusicBrainz states the
@@ -3252,15 +3471,23 @@ use constant ALT_RELEASE_MAX => 2;
 # candidate here comes from ONE service (the resolver only ever returns `$win`'s matches), so
 # this can never offer "the same album on Tidal" as though it were a different record.
 #
-# The residual gap is an EP and an album titled identically with no bracket to tell them
-# apart, which no title rule can split. That is where a service's own type field would earn
-# its keep — as a reason to OFFER a second row, never as a reason to drop one.
+# The residual gap was an EP or single and an album titled identically with no bracket to tell
+# them apart, which no title rule can split — and the live feed has two (2026-10-21: Troye
+# Sivan's *She's the Best* and @'s *Autosmile*, each a 1-track single beside the album). That is
+# where the service's own counts earn their keep, AS A REASON TO OFFER, never to drop (1.0.3):
+# a candidate with the ROW's own title is another release when BOTH sizes are known (_candSize)
+# and differ, so the single and the album offer each other while editions of one record (both
+# album-sized) still collapse. A size the service did not state changes nothing — the 0.9.27
+# behaviour, exactly, which is also what keeps two identical-looking rows with nothing to tell
+# them apart off the page. Such an alt carries `_altsize`, so the row can say which one it is.
+# Candidates with a DIFFERENT title are judged by title alone, as before.
 sub _releaseAlts {
     my ($primary, $res) = @_;
 
     # No service title means no evidence, and a guess here would offer the same record twice.
     my $pn = _releaseKey(($primary || {})->{_svctitle} // '');
     return () unless length $pn;
+    my $psize = ($primary || {})->{_size};
 
     my %seen = ($pn => 1);
     my @out;
@@ -3270,10 +3497,18 @@ sub _releaseAlts {
         next unless defined $t && !ref $t && length $t;
         my $n = _releaseKey($t);
         next unless length $n;
-        next if $seen{$n}++;
+        my $sz = $node->{_size};
+        my $bySize = $n eq $pn;
+        if ($bySize) {
+            next unless defined $psize && defined $sz && $sz ne $psize;
+            next if $seen{"$n\x{0}$sz"}++;
+        }
+        else {
+            next if $seen{$n}++;
+        }
         # A COPY, never the node the resolver cached and handed other callers — the same
         # rule the combined-review sides follow when they tag `_side`/`_sidetitle`.
-        push @out, { %$node, _altkind => 'release' };
+        push @out, { %$node, _altkind => 'release', ($bySize ? (_altsize => $sz) : ()) };
     }
     return @out;
 }
@@ -3459,6 +3694,16 @@ sub _findPlayableReview {
                 # leading hit is a deluxe edition must not be thrown away when the plain
                 # edition is right behind it. An exact one is promoted to the front, since
                 # the row takes the first node.
+                #
+                # UNLESS THE SIDE ALREADY LEADS WITH A FOLDED-EXACT MATCH (code review of
+                # 1.0.8). That lead is `_rowPick`'s choice, made in the side's own resolve:
+                # among folded-exact titles the first that is not single-sized. The strict
+                # test here is `_norm`, which does not fold a trailing EP/LP, so for side
+                # 'Foo' the 5-track "Foo EP" reads loose and the 1-track "Foo" exact, and
+                # promoting the strict one would hand the row back to the single 1.0.3 moved
+                # it off. The GATE is unchanged: the side survives only if some candidate is
+                # strict-exact. A folded-exact lead is no fragment (its release key equals the
+                # side's), so leaving it in place keeps the 0.9.21 protection intact.
                 if ($requireAll) {
                     for my $s (0 .. $#parts) {
                         my $items = $perSide[$s] || [];
@@ -3468,7 +3713,8 @@ sub _findPlayableReview {
                         my ($ex) = grep { _matchExactness($parts[$s], $items->[$_]) eq 'exact' }
                                    0 .. $#$items;
                         if (defined $ex) {
-                            unshift @$items, splice(@$items, $ex, 1) if $ex;
+                            unshift @$items, splice(@$items, $ex, 1)
+                                if $ex && !_exactFolded($parts[$s], $items->[0]);
                             next;
                         }
                         _dbgv("combined review '$album': dropping side '$parts[$s]' — "
@@ -3538,6 +3784,8 @@ sub _serveWaiters {
 #   winner, leg 2 had no API handler           UNVALIDATED   (was:  $unvalidated[$win])
 #   winner, an `empty_unverified` service
 #     above it did not win (0.9.36)            UNVALIDATED   (new — see the note in the sub)
+#   winner, the row is a single standing in
+#     for the album (`$standIn`, 1.0.5)         UNVALIDATED   (new — see the note in the sub)
 #   no winner, any transient failure           INCONCLUSIVE  (was:  $inconclusive)
 #   no winner, every service unavailable       INCONCLUSIVE  (was:  $unavailable == @adapters)
 #   no winner, some unavailable + some missed  NOMATCH
@@ -3556,9 +3804,23 @@ sub _serveWaiters {
 # INCONCLUSIVE — matching the old `0 == 0`, and the right answer anyway, though
 # `_findPlayable` returns before this on that path.
 sub _streamTtl {
-    my ($outcome, $nadapters, $win, $nitems, $unverified) = @_;
+    my ($outcome, $nadapters, $win, $nitems, $unverified, $standIn) = @_;
 
     if ($nitems) {
+        # A SINGLE STANDING IN FOR THE ALBUM STILL WON THE ROW (1.0.5). `_wantsTitleRetry` already
+        # treats an exact single on an album review as evidence the album is MISSING, and searched
+        # the title for it — except on a SELF-TITLED review, where no title leg runs because the
+        # artist search already was that search (`$wantAlbumLeg`), so that row costs ONE search a day,
+        # not two (1.0.8, code review of 1.0.7). When no album turned up, the single plays — but it is
+        # the same state as a review that lands before the release (ledger, t_perf section 12): the
+        # answer is expected to change, so it is held a day and the warm looks again. Pinned for
+        # thirty days it was §B shape (a)'s cost surviving the 1.0.3 fix. Measured before it was
+        # built, 2026-10-21: 0 of 68 live Qobuz rows are in this state (the only 1-3 track rows are
+        # SML and Ambarchi, album-sized by duration, and the Deafheaven EP, exempt), so it costs
+        # nothing today. The cost while it lasts, per such row per day: two searches when the stand-in
+        # is on the top-priority service; when a LOWER one holds it, the top service's two legs ran
+        # empty first and the fan-out ran both legs on every other service, so up to 2 x N.
+        return STREAM_UNVALIDATED_TTL if $standIn;
         # AN UNVERIFIABLE EMPTY ANSWER ABOVE THE WINNER (0.9.36). A service flagged
         # `empty_unverified` cannot tell "not in my catalogue" from "my API refused you": Spotty's
         # Pipeline turns a 502, a timeout and a 429 into the same `[]` as a genuine zero-hit. When
@@ -3814,12 +4076,13 @@ sub _findPlayable {
         # 3 loose over 168 matches, and all three loose ones were whole titles with no
         # exact rival to be promoted over them.
         #
-        # `grep` returns the matching INDEX because the block is a plain condition; the
-        # `if $ex` skips the no-op when the exact one is already first (and when there is
-        # none, `$ex` is undef). Same idiom as the split path, deliberately.
+        # AND AMONG THE EXACT ONES, NOT A SINGLE (1.0.3) — Troye Sivan's *She's the Best*: the
+        # 1-track single and the 12-track album are both exact, and service order put the
+        # single first. `_rowPick` carries the rule and its reasons; it returns 0 when nothing
+        # should move, so the splice below is skipped exactly as the old `if $ex` skipped it.
         if (@$items > 1) {
-            my ($ex) = grep { _exactFolded($album, $items->[$_]) } 0 .. $#$items;
-            unshift @$items, splice(@$items, $ex, 1) if $ex;
+            my $pick = _rowPick($album, $items);
+            unshift @$items, splice(@$items, $pick, 1) if $pick;
         }
 
         $items = [ @{$items}[0 .. STREAM_MAX_RESULTS - 1] ] if @$items > STREAM_MAX_RESULTS;
@@ -3827,8 +4090,11 @@ sub _findPlayable {
         # carries the whole truth table and the note on why it is not inline any more.
         # $resolve does not reach here until every adapter has reported (the loop above
         # returns on the first undef `$result[$i]`), so @outcome is complete by construction.
+        # Read AFTER `_rowPick`: a stand-in at index 0 means no exact non-single was there to take
+        # the row (`_rowPick` would have put it first), so the album really is missing here.
+        my $standIn = @$items ? _singleStandIn($album, $items->[0]) : 0;
         my $ttl = _streamTtl(\@outcome, scalar(@adapters), $win, scalar(@$items),
-                             [ map { $_->{empty_unverified} ? 1 : 0 } @adapters ]);
+                             [ map { $_->{empty_unverified} ? 1 : 0 } @adapters ], $standIn);
         # A failed cache write must not take the ANSWER with it. The callers below are
         # waiting on a result we already hold; the worst case of not storing it is that the
         # next open re-resolves. (Same guard, same reason, as API.pm's fetch sites — see the
@@ -3846,15 +4112,22 @@ sub _findPlayable {
         _dbgv("resolve '$artistNorm / $albumNorm': "
             . (defined $win ? "matched on $adapters[$win]{name} (" . scalar(@$items) . ') '
                               . _matchExactness($album, $items->[0])
+                              # 1.0.3: the size the row's pick was judged at, '?' = the service
+                              # stated no counts (so _rowPick could not use it)
+                              . ' size=' . (($items->[0] || {})->{_size} // '?')
                               . ((($outcome[$win] // '') ne OUTCOME_ANSWERED)
                                     ? ' UNVALIDATED (leg 2 never answered, '
+                                      . STREAM_UNVALIDATED_TTL . 's)'
+                                 : $standIn
+                                    ? ' UNVALIDATED (an exact single stands in for the album, '
                                       . STREAM_UNVALIDATED_TTL . 's)'
                                  : ($ttl == STREAM_UNVALIDATED_TTL)
                                     ? ' UNVALIDATED (a higher-priority service\'s empty answer is unverifiable, '
                                       . STREAM_UNVALIDATED_TTL . 's)' : '')
                             : "no match" . ($nErrored ? " ($nErrored inconclusive)" : "")
                                          . ($nUnavail ? " ($nUnavail unavailable)"   : "")
-                                         . ($ttl == STREAM_NOMATCH_TTL ? '' : " ttl=$ttl")));
+                                         . ($ttl == STREAM_NOMATCH_TTL ? '' : " ttl=$ttl")))
+            if _verbose();    # code review of 1.0.8: `_dbgv` gates after its argument is built, and this runs on every resolve
 
         # THE WAITERS ARE SERVED BEFORE $callback, AND EACH ONE IS GUARDED. $callback
         # chains into the full feed render — a lot of code, any of which can die — and the
@@ -3950,19 +4223,22 @@ sub _findPlayable {
             # conservative one and it is also the one the plugin shipped for four versions.
             #
             # AND LEG 1 CAN LEAD UNCONDITIONALLY, which is why there is no test on leg 2
-            # here. `_wantsTitleRetry` returns 0 the moment leg 1 holds a folded-exact, so
-            # reaching this merge at all PROVES `@leg1` is exact-free. The only exact that
-            # can exist is leg 2's, and the promotion in $resolve lifts it from wherever it
-            # sits in the merged list — the order never decided that case, only the case
-            # where nothing is exact. A conditional "lead with leg 2 when it brought the
-            # exact" was built first and is provably a no-op: it was anti-tested by
+            # here. `_wantsTitleRetry` returns 0 the moment leg 1 holds a folded-exact that
+            # is not a single standing in for an album, so reaching this merge PROVES `@leg1`
+            # holds no such exact — at most exact SINGLES (1.0.3, the Autosmile retry). The
+            # only exact non-single that can exist is leg 2's, and the promotion in $resolve
+            # (`_rowPick`, which prefers a non-single among the exact ones) lifts it from
+            # wherever it sits in the merged list — the order never decided that case, only
+            # the case where nothing is exact. A conditional "lead with leg 2 when it brought
+            # the exact" was built first and is provably a no-op: it was anti-tested by
             # replacing it with this line, and every assertion still held.
             #
-            # It also sidesteps a real edge in that promotion, which is `if $ex` and not
-            # `if defined $ex`. Leading with leg 2 puts its exact at index 0, where `$ex`
-            # is 0 and the unshift is skipped — harmless only because the row is already
-            # first. Leading with leg 1 (non-empty by the guard above) means an exact is
-            # always at index >= 1, so the promotion genuinely runs.
+            # It also sidesteps a real edge in that promotion, which is `if $pick` and not
+            # `if defined $pick` (`_rowPick` answers 0 for "leave it"). Leading with leg 2
+            # puts its exact at index 0, where the unshift is skipped — harmless only because
+            # the row is already first. Leading with leg 1 (non-empty by the guard above)
+            # means leg 2's exact non-single is always at index >= 1 — leg 1 holds at most
+            # exact singles, which `_rowPick` passes over — so the promotion genuinely runs.
             #
             # `_dedupeStreamItems` still collapses the rows both legs returned, and
             # `_releaseAlts` still offers the runner-up, so nothing is LOST by ordering —
@@ -4050,8 +4326,8 @@ sub _findPlayable {
         # makes the sub hold a reference to itself — a cycle Perl's refcounting can
         # never collect, so the closure and everything it captured leak for the life
         # of the process. That matters HERE more than anywhere else in the plugin:
-        # one is built per adapter per resolve (three services x ~150 items on the
-        # daily warm alone), and each one retains the matched album nodes through
+        # one is built per adapter per resolve (every service x ~150 items on each
+        # warm alone), and each one retains the matched album nodes through
         # $finish. Same defect and same fix as the sibling ListenBrainz plugin
         # (LBF 0.9.95). The thin wrapper handed to $runLeg captures $self but is not
         # captured BY it, so nothing points back at itself.
@@ -4083,8 +4359,10 @@ sub _findPlayable {
             if ($wantAlbumLeg && !$legs++ && _wantsTitleRetry($album, $res)) {
                 @leg1 = @$res;
                 Slim::Utils::Timers::killSpecific($svcTimer) if $svcTimer;
-                _dbgv("resolve $svc: " . (@leg1 ? scalar(@leg1) . ' loose match(es)' : 'no hit')
-                    . " for artist '$artist' — retrying on album '$album'");
+                # SAY WHICH SHAPE FIRED IT (1.0.6). Since 1.0.3 an exact single standing in for the
+                # album fires the retry too, and "loose" described it as the opposite of what it is.
+                _dbgv("resolve $svc: " . _retryReason($album, \@leg1)
+                    . " for artist '$artist' — retrying on album '$album'") if _verbose();
                 $runLeg->($qaChars, $qaBytes, 'album', sub { $self->($self, @_) });
                 return;
             }
@@ -4236,11 +4514,30 @@ sub _cacheStream {
 
 # Dedupe by service + display text (services sometimes return the same album
 # twice; different editions differ in name and are kept).
+#
+# ...AND BY SIZE (1.0.3). The display text is the SERVICE's label, and a title-track single and
+# its album render identically: Qobuz's `_albumItem` builds name/line2 from artist, title and
+# year only, so Troye Sivan's *She's the Best* single (Aug 2026) and album (Oct 2026) are the
+# same row to this key — the album was discarded HERE, before `_rowPick` could ever see it, and
+# the Autosmile title leg's album would have gone the same way. A size the service did not state
+# is '' on both sides, so without counts this collapses exactly what it did before. The pair it
+# now keeps is VISIBLE wherever a list of matches is drawn (reviewDetail), so it is labelled
+# there by size — `_sizeLabelSameTitled`.
+#
+# WHAT A ROW LOOKS LIKE on a service's list — service, label, subtitle. The dedupe adds the size to
+# it; `_sizeLabelSameTitled` counts on it alone to find the pairs the dedupe kept. One key for both
+# (1.0.8, code review of 1.0.7): two hand-kept copies would let a pair slip past the labeller
+# unannounced the day one of them gains a field.
+sub _streamLabelKey {
+    my ($it) = @_;
+    return join('|', $it->{_svc} // '', $it->{name} // '', $it->{line2} // '');
+}
+
 sub _dedupeStreamItems {
     my ($items) = @_;
     my (%seen, @out);
     for my $it (@{ $items || [] }) {
-        my $k = join('|', $it->{_svc} // '', $it->{name} // '', $it->{line2} // '');
+        my $k = _streamLabelKey($it) . '|' . ($it->{_size} // '');
         next if $seen{$k}++;
         push @out, $it;
     }
@@ -4533,6 +4830,7 @@ sub _searchQobuz {
             # the SERVICE's artist spelling ($candArtist) rather than Pitchfork's.
             $item->{_svctitle} = _stripArtistAffix($album->{title}, $candArtist);
             $item->{_year}     = _svcYear($album);
+            $item->{_size}     = _candSize($album);   # 1.0.3: _rowPick / _releaseAlts
             $firstAt //= $idx;
             push @out, $item;
         }
@@ -4580,6 +4878,7 @@ sub _searchTidal {
             # the SERVICE's artist spelling ($candArtist) rather than Pitchfork's.
             $item->{_svctitle} = _stripArtistAffix($album->{title}, $candArtist);
             $item->{_year}     = _svcYear($album);
+            $item->{_size}     = _candSize($album);   # 1.0.3: _rowPick / _releaseAlts
             $firstAt //= $idx;
             push @out, $item;
         }
@@ -4634,6 +4933,7 @@ sub _searchDeezer {
             # the SERVICE's artist spelling ($candArtist) rather than Pitchfork's.
             $item->{_svctitle} = _stripArtistAffix($album->{title}, $candArtist);
             $item->{_year}     = _svcYear($album);
+            $item->{_size}     = _candSize($album);   # 1.0.3: _rowPick / _releaseAlts
             $firstAt //= $idx;
             push @out, $item;
         }
@@ -4723,6 +5023,7 @@ sub _searchSpotify {
             # The SERVICE's own title (`name` on Spotify) and release year — see _searchQobuz.
             $item->{_svctitle} = _stripArtistAffix($album->{name}, $candArtist);
             $item->{_year}     = _svcYear($album);
+            $item->{_size}     = _candSize(_spotifySizeView($album));   # 1.0.3: see _spotifySizeView
             $firstAt //= $idx;
             push @out, $item;
         }

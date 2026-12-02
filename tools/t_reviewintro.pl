@@ -44,9 +44,6 @@ BEGIN {
     sub putList { my ($k,$i,$v)=@_; return 0 unless ref $i eq 'ARRAY' && @$i;
                   $LISTS{$k}=$i; $VER{$k}=$v; $AGE{$k}=0; 1 }
     sub listAge    { exists $LISTS{$_[0]} ? ($AGE{$_[0]} // 0) : undef }
-    sub forget     { delete $LISTS{$_[0]}; delete $AGE{$_[0]}; delete $VER{$_[0]}; 1 }
-    sub forgetAll  { %LISTS=(); %AGE=(); %VER=(); 1 }
-    sub storedKeys { sort keys %LISTS }
     sub reset_db   { %LISTS=(); %AGE=(); %VER=(); kvReset(); }
     # KV SIDE (0.9.11) — the resolve cache, the newest-year answer and the negative
     # markers all live here now, not in Slim::Utils::Cache. A REAL in-memory store:
@@ -197,6 +194,42 @@ my $LINK = 'https://pitchfork.com/reviews/albums/x/';
     is('and PITCHFORK\'s side title',                $side->[2]{name}, 'Yaeji - EP2');
 }
 
+# --- 6b. a release offered only for its SIZE says which one it is (1.0.3) ----
+# Troye Sivan's *She's the Best*: the single and the album share a title, so the alt row's
+# label reads exactly like the row the reader drilled in from. The size word goes on LINE2,
+# never the label — a Spotify alt is `native_favurl` and ListenLater stores its LABEL as the
+# album title (ledger: `IT IS ON `line2`, AND IT MUST NEVER MOVE`).
+{
+    my (undef, $out) = render({
+        capsule => $CAP, link => $LINK, artist => 'Troye Sivan',
+        _alt => [ { name => 'Troye Sivan - She\'s the Best', _svctitle => "She's the Best",
+                    _altkind => 'release', _altsize => 'single', type => 'playlist', url => \&inner_hash } ],
+    });
+    is('line2 names the size',
+        $out->[2]{line2}, "PLUGIN_PITCHFORKREVIEWS_ALSO_RELEASED \x{b7} PLUGIN_PITCHFORKREVIEWS_SIZE_SINGLE");
+    is('...the label is untouched',      $out->[2]{name},  "Troye Sivan - She's the Best");
+    is('...and so is line1',             $out->[2]{line1}, "Troye Sivan - She's the Best");
+
+    my (undef, $alb) = render({ artist => 'Bomb', link => $LINK,
+        _alt => [ { _svctitle => 'Bomb', _altkind => 'release', _altsize => 'album', type => 'playlist', url => \&inner_hash } ] });
+    is('the album direction', $alb->[1]{line2}, "PLUGIN_PITCHFORKREVIEWS_ALSO_RELEASED \x{b7} PLUGIN_PITCHFORKREVIEWS_SIZE_ALBUM");
+
+    my (undef, $side) = render({ artist => 'Yaeji', link => $LINK,
+        _alt => [ { _sidetitle => 'EP2', _altsize => 'single', type => 'playlist', url => \&inner_hash } ] });
+    is('CONTROL: a combined-review side never carries a size word', $side->[1]{line2}, 'PLUGIN_PITCHFORKREVIEWS_ALSO_REVIEWED');
+
+    my (undef, $junk) = render({ artist => 'X', link => $LINK,
+        _alt => [ { _svctitle => 'Y', _altkind => 'release', _altsize => 'mixtape', type => 'playlist', url => \&inner_hash } ] });
+    is('CONTROL: an unknown size word is not invented', $junk->[1]{line2}, 'PLUGIN_PITCHFORKREVIEWS_ALSO_RELEASED');
+
+    # A cstring for a token missing from strings.txt does not fail: LMS shows the raw token.
+    my $st = do { local (@ARGV, $/) = ('PitchforkReviews/strings.txt'); <> } // '';
+    for my $tok (qw(PLUGIN_PITCHFORKREVIEWS_SIZE_SINGLE PLUGIN_PITCHFORKREVIEWS_SIZE_EP
+                    PLUGIN_PITCHFORKREVIEWS_SIZE_ALBUM)) {
+        ok("strings.txt declares $tok with EN and NL", $st =~ /^\Q$tok\E\n\tEN\t[^\n]*\n\tNL\t\S/m);
+    }
+}
+
 # --- 7. the matched service is Material's BADGE over the artwork (2026-09-18) ---------
 # Material draws a service emblem from `extid`, reading only the part before the first ':'
 # against its misc/emblems.json. A matched row carries the adapter name (`_svc`, capitalised)
@@ -231,6 +264,42 @@ my $LINK = 'https://pitchfork.com/reviews/albums/x/';
     is('a second release in the drill-in wears its own badge', $out->[2]{extid}, 'tidal:album:b2');
     ok('CONTROL: an alt with no service carries none', !exists $out->[3]{extid});
 }
+
+# --- 8. every Pitchfork mark in a Material view is single-colour (1.0.9 / 1.0.10) ---------
+# Material recolours an icon only when it is named `_svg.png` (it then draws the `.svg`
+# beside it, rewriting #000 to the theme colour). The colour stays on the four section TILES
+# and the installed icon only — ledger §A2 `THE MATERIAL ICON IS SINGLE-COLOUR`.
+{
+    my (undef, $out) = render({ capsule => $CAP, link => $LINK });
+    like_svg('the "Read the full review" mark is the recolourable _svg.png form', $out->[1]{image});
+
+    my $src = join '', map { local (@ARGV, $/) = ($_); <> }
+        $BROWSE, 'PitchforkReviews/HomeExtras.pm', 'PitchforkReviews/Plugin.pm';
+    ok('no Material-facing code names the full-colour PitchforkReviewsIcon.png',
+        $src !~ /PitchforkReviewsIcon\.png/);
+    ok('CONTROL: the four section tiles are still the colour artwork',
+        4 == (() = $src =~ /images\/menu-[a-z-]+\.png'/g));
+
+    # 1.0.11: the file name is the browser's cache key (Material serves the .svg for 31 days under
+    # a URL only MATERIAL's version changes), so the views must not name the pre-1.0.9 file.
+    my $xml = do { local (@ARGV, $/) = ('PitchforkReviews/install.xml'); <> };
+    ok('no Material-facing code or install.xml names the old PitchforkReviewsIcon_svg.png',
+        "$src$xml" !~ /PitchforkReviewsIcon_svg\.png/);
+    my %named = map { $_ => 1 } "$src$xml" =~ m{(plugins/PitchforkReviews/html/images/[\w-]+)_svg\.png}g;
+    ok('install.xml <icon> is the single-colour mark',
+        $xml =~ m{<icon>plugins/PitchforkReviews/html/images/PitchforkReviewsIconMono_svg\.png</icon>});
+
+    # Every .svg Material can be asked for: each one the code names, plus the old name a home pin may hold.
+    for my $base ((sort keys %named), 'plugins/PitchforkReviews/html/images/PitchforkReviewsIcon') {
+        my ($name) = $base =~ m{([^/]+)$};
+        my $svg = do { local (@ARGV, $/) = ("PitchforkReviews/HTML/EN/$base.svg"); eval { <> } } // '';
+        ok("$name.svg exists beside its _svg.png", length $svg);
+        ok("$name.svg embeds no raster (Material cannot recolour one)", $svg !~ /<image\b/);
+        my @paint = $svg =~ /(?:fill|stroke)="([^"]*)"/g;
+        ok("$name.svg paints only #000 or none", @paint && !grep { $_ ne '#000' && $_ ne 'none' } @paint);
+    }
+}
+sub like_svg { my ($d, $g) = @_; ok("$d (got '" . ($g // '') . "')", ($g // '') =~ /_svg\.png$/) }
 
 printf "\n%d passed, %d failed\n", $p, $f;
 exit($f ? 1 : 0);

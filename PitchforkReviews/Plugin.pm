@@ -88,7 +88,6 @@ sub _warmRetryDelay {
 }
 
 sub _resetWarmBackoff { $_warmFails = 0; return }   # test seam
-sub _warmFailCount    { return $_warmFails }        # test seam
 
 my $log = Slim::Utils::Log->addLogCategory({
     'category'     => 'plugin.pitchforkreviews',
@@ -192,8 +191,8 @@ sub initPlugin {
     # NB: OPMLBased takes the app/menu icon from install.xml <icon>
     # (_pluginDataFor('icon')) and ignores an icon => arg — same as the
     # ListenBrainz plugin. The _svg.png convention lets Material recolour the
-    # sibling .svg per theme: PitchforkReviewsIcon.svg is the Pitchfork round mark
-    # (ring in #000 so Material themes it; the arrows stay Pitchfork red).
+    # sibling .svg per theme: PitchforkReviewsIconMono.svg is the Pitchfork round mark,
+    # ring and arrows in one colour (1.0.9; renamed 1.0.11, see Browse.pm HEADER_ICON).
     $class->SUPER::initPlugin(
         tag    => 'pitchforkreviews',
         feed   => \&Plugins::PitchforkReviews::Browse::topLevel,
@@ -233,10 +232,10 @@ sub postinitPlugin {
         } or $log->error("Failed to register Material home extras: $@");
     }
 
-    # Pre-resolve the two listings to streaming shortly after startup, then daily,
-    # so the home shelves (and browse lists) open from a warm cache instead of
-    # running an up-to-18s resolve live on the Material home carousel. Delayed so
-    # it doesn't compete with boot; the whole build benefits (not just Material).
+    # Pre-resolve the lists to streaming shortly after startup, then every
+    # WARM_INTERVAL, so the home shelves (and browse lists) open from a warm store
+    # instead of running a live resolve on the Material home carousel. WARM_DELAY
+    # is short on purpose (see its note above); the whole build benefits.
     Slim::Utils::Timers::setTimer(undef, time() + WARM_DELAY, \&_warmTick);
 
     return;

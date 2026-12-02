@@ -81,9 +81,26 @@ use constant HSA_URL     => 'https://pitchfork.com/reviews/best/high-scoring-alb
 # A PUBLISHED year-end list never changes again, so it is stored PERMANENTLY (DB.pm)
 # and has no TTL at all. YEAR_TTL applies to one list only: the current year, which can
 # still be corrected in the days after it lands.
-use constant LIST_BASE       => 'https://pitchfork.com/features/lists-and-guides/';
 use constant YEAR_MIN        => 2016;              # verified parseable back to here; older lists use ad-hoc slugs
 use constant YEAR_TTL        => 30 * 86400;
+# WHERE A LIST IS FOUND (1.0.13): THAT YEAR'S DECEMBER SITEMAP, with ONE known address per
+# year as the backup (1.0.14, see _yearGuessUrl).
+# The addresses used to be GUESSED from the archive's slug eras. The 2026 list was
+# published at /story/best-albums-2026/, which no guess reached, so the section stuck on
+# 2025. Pitchfork publishes new articles at /story/ since 2026 and does NOT move them into
+# the archive later (measured 2026-12-02: 2025 was published in the archive; a July 2026
+# /story/ article is still at /story/). The monthly sitemap lists every article at its
+# real address and never rolls over: sitemap-<year>-12.xml names that year's list for
+# 11 of 11 years 2016-2026 (tools/live_yearsitemap.pl), including months outside the
+# sitemap index. It updates as articles are published (its lastmod is the newest
+# article's minute). A month not yet started is a 117-byte 404. Only the ADDRESS comes
+# from the sitemap; the entries still come from the list page itself through _parseYear.
+# BUT THE MONTHLY LAYOUT IS ONLY ~7 MONTHS OLD (first captured 2026-05-01; before that a
+# weekly layout that is now gone), so the backup exists for the day it is renamed again.
+use constant YEAR_SITEMAP    => 'https://pitchfork.com/sitemap-%d-12.xml';   # every list 2016-2026 was published in December
+use constant LIST_BASE       => 'https://pitchfork.com/features/lists-and-guides/';   # the archive: 2016-2025
+use constant STORY_BASE      => 'https://pitchfork.com/story/';                       # 2026 on (never moved)
+use constant STORY_FROM      => 2026;              # the first list published at /story/
 
 use constant CAPSULE_MIN     => 80;                # a body <p> shorter than this isn't an entry blurb
 # How long "the newest published year is N" is trusted. When N is the newest year
@@ -94,13 +111,19 @@ use constant LATEST_TTL      => 30 * 86400;
 use constant LATEST_WAIT_TTL => 12 * 3600;
 use constant PUBLISH_MONTH   => 10;                # 0-based: from November, this year's list may exist
 # How long a FAILED answer is held. Without these every home-shelf render, tile
-# open and daily warm re-runs the whole sweep — getLatestYear probes _topYear
-# down to YEAR_MIN, and each probe is a getYearList fetch of a ~1.7MB article, so
-# a slug change or an outage costs ~10-21 large HTTP requests EVERY time. Kept
+# open and warm tick re-runs the whole sweep — getLatestYear probes _topYear
+# down to YEAR_MIN, and each probe is a getYearList fetch (since 1.0.13 a sitemap read,
+# then the page it names, then the year's backup address when that differs or fails), so
+# an address change or an outage costs up to ~33 HTTP requests over 2016-2026 EVERY time. Kept
 # deliberately short: long enough to stop the storm, far shorter than the 12h
 # December polling interval, so self-promotion is unaffected. `force => 1` (the
 # Refresh row) skips these, so a manual retry is always immediate.
 use constant LATEST_MISS_TTL => 3600;              # 1h — "no list found at all"
+# "The newest published year". ONE copy, read by getLatestYear and cachedLatestYear: the
+# :4 -> :5 bump (1.0.13) had to edit both by hand, and missing one would leave the warm
+# reading a key nothing writes. :5 because a server that had already settled on 2025 held
+# that answer for up to 12h, so the sitemap lookup would not have run until it expired.
+use constant LATEST_KEY      => 'pfr:year:latest:5';
 use constant YEAR_MISS_TTL   => 3600;              # 1h — "this year has no list"
 # The SAME rule on the feed path, which never had one. A feed's freshness is measured
 # from `stored_at`, and that moves only when putList runs — i.e. only on a successful
@@ -260,19 +283,6 @@ sub getHsa     { my ($cb, %o) = @_; _fetchState(HSA_URL,     'hsa',     0,      
 # Year-end lists
 # ---------------------------------------------------------------------------
 
-# The slug moved twice, so it is derived per era rather than assumed. Verified
-# live for every year 2016-2025 (500/500 entries parsed clean):
-#   2019+      best-albums-<year>            <- also the guess for a FUTURE year
-#   2017-2018  the-50-best-albums-of-<year>
-#   2016       <id>-the-50-best-albums-of-2016   (the old numeric-prefixed form)
-# A future year is tried under BOTH modern forms before giving up, so a slug
-# change back to the older wording doesn't need a plugin update.
-my %YEAR_SLUG = (
-    2016 => '9980-the-50-best-albums-of-2016',
-    2017 => 'the-50-best-albums-of-2017',
-    2018 => 'the-50-best-albums-of-2018',
-);
-
 sub _min { $_[0] < $_[1] ? $_[0] : $_[1] }
 
 # How long to trust "the newest published list is $probe".
@@ -288,10 +298,69 @@ sub _latestTtl {
     return _min(LATEST_TTL, _secsToWindow($now));
 }
 
-sub _yearUrls {
+# Pure: the December sitemap's text -> the address of $y's list, or undef. A sitemap has
+# no titles, so the list is recognised by the LAST PATH SEGMENT of its address, matched
+# WHOLE against the names it has had: best-albums-<y> (2019-2026),
+# the-50-best-albums-of-<y> (2017-2018), <id>-the-50-best-albums-of-<y> (2016), and
+# best-albums-of-<y>. Whole, because the same file lists the genre lists
+# (best-rap-albums-2025, best-pop-albums-2025 ...) and articles whose names merely
+# CONTAIN "best-albums" (2022-12 has one). Only a pitchfork.com address is taken, since it
+# is fetched next.
+sub _yearSitemapLink {
+    my ($xml, $y) = @_;
+    return undef unless defined $xml && $y;
+    while ($xml =~ m{<loc>\s*(https://pitchfork\.com/[^<\s]*?)\s*</loc>}g) {
+        my $u = _decodeEntities($1);
+        my ($seg) = $u =~ m{/([^/?#]+)/?$} or next;
+        return $u if $seg =~ /^(?:\d+-)?(?:the-50-)?best-albums-(?:of-)?\Q$y\E$/;
+    }
+    return undef;
+}
+
+# THE BACKUP (Simon, 2026-12-02): the one address $y's list has under its era's naming,
+# tried when the sitemap names none, or when the page it names fails. Every one of these was
+# checked against the sitemap's own answer: 11 of 11 identical, 2016-2026
+# (tools/live_yearsitemap.pl). The archive holds ONLY 2016-2025: Pitchfork never moves a
+# /story/ list there, so a later year's backup is its /story/ address, not an archive guess.
+#   2026+      /story/best-albums-<y>/
+#   2019-2025  archive best-albums-<y>
+#   2017-2018  archive the-50-best-albums-of-<y>
+#   2016       archive 9980-the-50-best-albums-of-2016   (the old numeric-prefixed form)
+my %YEAR_SLUG = (
+    2016 => '9980-the-50-best-albums-of-2016',
+    2017 => 'the-50-best-albums-of-2017',
+    2018 => 'the-50-best-albums-of-2018',
+);
+
+sub _yearGuessUrl {
     my ($y) = @_;
-    return (LIST_BASE . $YEAR_SLUG{$y} . '/') if $YEAR_SLUG{$y};
-    return (LIST_BASE . "best-albums-$y/", LIST_BASE . "the-50-best-albums-of-$y/");
+    return STORY_BASE . "best-albums-$y/" if $y >= STORY_FROM;
+    return LIST_BASE . ($YEAR_SLUG{$y} // "best-albums-$y") . '/';
+}
+
+# Read $y's December sitemap and call $done exactly once with the list's address, or with
+# undef when there is none: the month not started (404), the list not published yet, or
+# the sitemap unreachable. undef is answered exactly like a list that does not exist, so
+# getYearList's miss marker and last-good-copy fallback apply unchanged.
+sub _readYearSitemap {
+    my ($y, $done) = @_;
+    my $map = sprintf(YEAR_SITEMAP, $y);
+    Slim::Networking::SimpleAsyncHTTP->new(
+        sub {
+            my $http = shift;
+            my $at = eval { _yearSitemapLink($http->content, $y) };
+            $log->error("year:$y sitemap read failed ($map): $@") if $@;
+            $log->info("year:$y " . ($at ? "list is at $at" : "no list in $map"));
+            $done->($at);
+        },
+        sub {
+            my ($http, $error) = @_;
+            # A 404 is the EXPECTED answer for a December not started yet.
+            $log->info("year:$y sitemap miss ($map): $error");
+            $done->(undef);
+        },
+        { timeout => HTTP_TIMEOUT },
+    )->get($map, 'User-Agent' => UA);
 }
 
 # The newest year that COULD have a list published. Pitchfork has published in
@@ -377,8 +446,9 @@ sub getYearList {
     #
     # NOT gated on `!$stored`, which is where this read used to be inert. A closed year
     # returns above and never reaches here, so the only caller that gets this far WITH a
-    # stored list is the CURRENT year gone stale — precisely the one whose sweep costs two
-    # ~1.7MB fetches, and precisely the one the marker was added to suppress. The list is
+    # stored list is the CURRENT year gone stale — precisely the one whose sweep costs a
+    # sitemap read plus up to two ~1.7MB page fetches, and precisely the one the marker was
+    # added to suppress. The list is
     # still served; only the sweep is skipped, which is what YEAR_MISS_TTL's own note
     # above already claims.
     #
@@ -394,18 +464,24 @@ sub getYearList {
     # Stale-while-revalidate + coalescing (see _shareFetch). Worth more here than
     # anywhere else: a PUBLISHED year-end list never changes again, so the copy
     # served while the refresh runs is not merely acceptable, it is the same list —
-    # and the fetch it replaces is a ~1.7MB article, tried against up to two
-    # candidate slugs. getLatestYear probes through this sub, so its sweep gets the
+    # and the fetch it replaces is a sitemap read plus a ~1.7MB article.
+    # getLatestYear probes through this sub, so its sweep gets the
     # same benefit. An empty return means an in-flight fetch adopted this caller.
     my ($answered, $cbDone) = _shareFetch($key, $stored, $cb, \%opts);
     return unless $cbDone;
-    $cb = $cbDone;
+    # EXACTLY ONCE (1.0.15). The page request is issued from INSIDE the sitemap's response,
+    # so it has its own _issueFetch guard (in $try below), and a guard that answers must
+    # never be a SECOND answer: $cbDone deletes this key's %PENDING slot, so a second call
+    # would delete a slot a LATER caller has claimed since.
+    { my $answer = $cbDone; my $fired = 0; $cb = sub { return if $fired++; $answer->(@_) }; }
 
-    # Inside the guard from here: _yearUrls and the request-issue both run before any
-    # response can arrive, so a throw in either would strand the slot claimed just
-    # above (see _issueFetch).
+    # The SITEMAP request is issued here, before any response can arrive, so this guard
+    # covers it. The PAGE requests are issued later, from inside a response (the sitemap's,
+    # or a failed page's), where this guard has long returned: each one is wrapped in its
+    # own _issueFetch in $try. A throw at either point would otherwise strand the slot
+    # claimed just above for the life of the process (see _issueFetch).
     _issueFetch($cb, $stored, $key, sub {
-    my @urls = _yearUrls($year);
+    my @urls;                      # filled below: the sitemap's address, then the backup
     # SELF-PASSING sub, not a self-capturing closure. `my $x; $x = sub {... $x ...}`
     # makes the sub hold a reference to itself, which Perl's refcounting can never
     # free — the closure and everything it captured (here the whole parsed list)
@@ -415,11 +491,11 @@ sub getYearList {
         my ($self) = @_;
         my $url = shift @urls;
         unless ($url) {
-            # Every candidate slug failed. Fall back to the last good parse so a
+            # No address in the sitemap, or the page at it failed. Fall back to the last good parse so a
             # transient outage doesn't empty a list the user was just browsing.
             $log->warn("no year-end list found for $year");
-            # Cache the MISS briefly, or every render re-runs the full candidate sweep —
-            # two ~1.7MB article fetches (see YEAR_MISS_TTL). This is a SEPARATE key, not
+            # Cache the MISS briefly, or every render re-runs the sitemap read and the
+            # ~1.7MB article fetch (see YEAR_MISS_TTL). This is a SEPARATE key, not
             # the stored list: a failed sweep must never overwrite a good stored year,
             # which is what the old design risked by writing the answer to the working
             # key. The user keeps seeing the list; only the sweep is suppressed.
@@ -427,14 +503,15 @@ sub getYearList {
             return $cb->($stored || []);
         }
 
+        _issueFetch($cb, $stored, $key, sub {
         Slim::Networking::SimpleAsyncHTTP->new(
             sub {
                 my $http = shift;
                 # Guarded for the same reason as _fetchState above: $cb is what
                 # releases this key's coalescing slot, so a die on the way to it
                 # strands the key in %PENDING for the life of the process. A parse
-                # fault is treated as "this slug didn't work" and falls through to
-                # the next candidate, which always ends at a $cb.
+                # fault is treated as "this address didn't work" and falls through to
+                # the no-list answer, which always ends at a $cb.
                 my $items = eval { _parseYear($http->content, $year, $url) };
                 if ($@) {
                     $log->error("$key parse failed ($url): $@");
@@ -463,15 +540,25 @@ sub getYearList {
             },
             sub {
                 my ($http, $error) = @_;
-                # A 404 is the EXPECTED answer for a year not published yet (and for
-                # the wrong slug of an era), so this is info, not a warning.
+                # $url is the sitemap's address or the year's backup (_yearGuessUrl); a
+                # 404 on the backup is the EXPECTED answer while a list is not out yet.
                 $log->info("year fetch miss ($url): $error");
                 $self->($self);
             },
             { timeout => HTTP_TIMEOUT },
         )->get($url, 'User-Agent' => UA);
+        });
     };
-    $try->($try);
+    # The address comes from the year's December sitemap (see YEAR_SITEMAP); the year's
+    # backup address follows it (1.0.14), skipped when it is the same address, so a working
+    # sitemap costs nothing extra. When both fail, $try ends at the same "no list found"
+    # answer, miss marker and last-good-copy fallback as before.
+    _readYearSitemap($year, sub {
+        my $at = shift;
+        my $guess = _yearGuessUrl($year);
+        @urls = grep { defined } ($at, (!$at || $at ne $guess) ? $guess : ());
+        $try->($try);
+    });
     });
 }
 
@@ -480,13 +567,13 @@ sub getYearList {
 # THIS is what makes the feature self-updating: it probes down from the newest
 # year that could exist and remembers the answer. While the current year's list
 # is still awaited the answer is held for only LATEST_WAIT_TTL, so the December
-# publication is picked up within hours — the daily warm re-probes on its own, so
+# publication is picked up within hours — the warm (every 3h) re-probes on its own, so
 # it promotes even if nobody opens the menu. Once the newest possible year IS
 # published there is nothing newer to find, so the answer is cached hard.
 sub getLatestYear {
     my ($cb, %opts) = @_;
 
-    my $key = 'pfr:year:latest:4';
+    my $key = LATEST_KEY;
     if (!$opts{force}) {
         # 0 is the NEGATIVE sentinel — a COMPLETED sweep that found nothing. It has
         # to be distinguishable from a cache miss (a plain truth test would read it
@@ -534,23 +621,21 @@ sub getLatestYear {
     $try->($try);
 }
 
-# Every year we can offer, newest first. YEAR_MIN is the floor: 2016 is the
-# oldest list that parses cleanly under this shape (older ones use ad-hoc slugs
-# and a different body layout).
-# The newest year IF it is already known, without ever fetching. For callers that
-# must answer synchronously — the top-level menu builds its tiles inline, and
-# blocking the whole app menu on a 1.7MB article fetch to label one tile would be
-# a bad trade. Returns undef until something (a feed open, or the daily warm) has
-# resolved it; the caller falls back to the generic label.
-# `|| undef` collapses the 0 negative sentinel (see getLatestYear) back to "not
-# known", which is what a caller falling back to a generic label expects.
-sub cachedLatestYear { return Plugins::PitchforkReviews::DB::kvGet('pfr:year:latest:4') || undef; }
+# The newest year IF it is already known, without ever fetching. Returns undef
+# until something (a feed open, or the warm) has resolved it. Its one caller is
+# warmCache, which takes it as the top of the back-catalogue range and falls back
+# to the year it just warmed. `|| undef` collapses the 0 negative sentinel (see
+# getLatestYear) back to "not known", so that fallback applies.
+sub cachedLatestYear { return Plugins::PitchforkReviews::DB::kvGet(LATEST_KEY) || undef; }
 
 # (cachedYears / nextUncachedYear lived here. They served an incremental warm — the
 # years already opened, plus one reach-ahead per tick — which the boot-time prefetch of
 # ALL years replaces outright. Deleted rather than left unused: a year-end list is a
 # fixed entity, so there was never anything for the warm to be incremental about.)
 
+# Every year we can offer, newest first. YEAR_MIN is the floor: 2016 is the
+# oldest list that parses cleanly under this shape (older ones use ad-hoc slugs
+# and a different body layout).
 sub yearsAvailable {
     my ($cb) = @_;
     getLatestYear(sub {
