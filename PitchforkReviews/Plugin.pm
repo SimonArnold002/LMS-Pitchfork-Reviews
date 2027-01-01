@@ -167,23 +167,9 @@ sub initPlugin {
                 match => qr/media\.pitchfork\.com/,
                 func  => \&Plugins::PitchforkReviews::Browse::pitchforkImageProxy,
             );
-            # ...and the SERVICES' own CDNs, which is where a MATCHED row's artwork
-            # actually comes from (see the note on qobuzImageProxy). 0.8.8 left these
-            # out on the reasoning that they belong to their own plugins; the effect
-            # was that the sizing applied only to unmatched rows.
-            Slim::Web::ImageProxy->registerHandler(
-                match => qr/static\.qobuz\.com/,
-                func  => \&Plugins::PitchforkReviews::Browse::qobuzImageProxy,
-            );
-            Slim::Web::ImageProxy->registerHandler(
-                match => qr/resources\.tidal\.com/,
-                func  => \&Plugins::PitchforkReviews::Browse::tidalImageProxy,
-            );
-            Slim::Web::ImageProxy->registerHandler(
-                match => qr/dzcdn\.net/,
-                func  => \&Plugins::PitchforkReviews::Browse::deezerImageProxy,
-            );
-            $log->info("Registered Pitchfork + Qobuz/Tidal/Deezer artwork image-proxy handlers");
+            # Pitchfork's pictures only. LMS runs a handler on every picture whose address
+            # matches, whichever plugin it belongs to, so never add a streaming service's here.
+            $log->info("Registered the Pitchfork artwork image-proxy handler");
         }
         1;
     } or $log->warn("Image-proxy handler registration failed: $@");

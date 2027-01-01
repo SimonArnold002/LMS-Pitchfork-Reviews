@@ -2798,8 +2798,7 @@ sub _fitCover {
     # applying it to a non-square URL changes the aspect ratio — and on Tidal, whose
     # renditions are a fixed set, invents one that does not exist (a 404, no picture).
     # Defensive here rather than a live fix: an album cover is square, and this only ever
-    # runs on covers WE put on OUR rows. The proxy handlers below see other plugins' URLs,
-    # where the same mistake was reachable — see tidalImageProxy.
+    # runs on covers WE put on OUR rows.
 
     # Tidal: .../<uuid path>/1280x1280.jpg — the one real offender.
     if ($url =~ m{resources\.tidal\.com/}) {
@@ -2821,28 +2820,6 @@ sub _fitCover {
     return $url;
 }
 
-# MAY THIS REWRITE HAPPEN? A handler may only ever go DOWN, and that has to be measured
-# against the width the URL ALREADY CARRIES — not merely against the top of our own ladder,
-# which is all the ladders' top rungs could ever enforce.
-#
-# The handlers are registered by CDN HOST (Plugin::initPlugin) and Slim::Web::ImageProxy
-# matches on the URL, never on which plugin produced the row. So EVERY Qobuz/Tidal/Deezer
-# cover on this server passes through them: the service plugins' own browse lists,
-# Material's Now Playing, anything at all. Those URLs were authored elsewhere, at whatever
-# size that caller wanted, and the ladder cap cannot speak for them — a row already asking
-# for 80x80 that meets a 300 spec was being rewritten UP to 320x320, i.e. more bytes than
-# the row asked for, in a plugin that never opted in.
-#
-# An undefined/unreadable current width means the URL states no size we can compare
-# (Qobuz's unbounded `_max`), which is always worth shrinking. Equal is a no-op: the URL
-# already satisfies the spec, so leaving it verbatim also keeps the proxy's cache warm.
-sub _onlyDown {
-    my ($cur, $w) = @_;
-    return 0 unless $w;
-    return 1 unless defined $cur && length $cur;
-    return $cur > $w ? 1 : 0;
-}
-
 # Slim::Web::ImageProxy handler for Pitchfork's own artwork, registered from
 # Plugin::initPlugin. Returning a url answers synchronously (ImageProxy.pm:229).
 #
@@ -2862,108 +2839,9 @@ sub pitchforkImageProxy {
             640 => 640,
         });
     };
+    # Only ever to a smaller width than the address already has.
     my ($cur) = $url =~ m{/w_(\d+),};
-    $url =~ s{/w_\d+,}{/w_$w,} if _onlyDown($cur, $w);
-    return $url;
-}
-
-# The SERVICES' artwork, same handler shape, registered from Plugin::initPlugin.
-#
-# 0.8.8 deliberately left these to "their plugins to manage" and sized only
-# media.pitchfork.com. That was the wrong call, and its own measurements say so:
-# a MATCHED row renders the SERVICE's cover (_reviewRow prefers `_cover`), and the
-# Pitchfork cover is only the fallback for a row that DIDN'T match. So the one
-# handler that could size a thumbnail was wired to the path the matcher was busy
-# emptying — the better matching got, the less of the artwork it touched. On a
-# well-resolved list essentially every row bypassed it.
-#
-# _fitCover still exists and still runs first, but it is a CEILING (640) applied at
-# render time with no idea what size is being asked for. Material asks a browse row
-# for _150x150_f / _300x300_f, so a 640 fetch to draw a 150 thumbnail was the norm.
-# These handlers see the actual spec and name the smallest size that satisfies it.
-#
-# TWO RULES, and the second is the one 0.8.8 got wrong in the other direction.
-#
-# (1) LADDERS ARE EVIDENCE-BACKED ONLY. An unrecognised size is not a bigger
-#     download, it is a 404 and no picture at all — the rule _fitCover already states.
-#       Qobuz  50/100/150/230/600 — the fixed ladder documented on _fitCover above.
-#       Tidal  320/640            — both measured (41KB / …, 0.8.8); 640 is also
-#                                   what _fitCover has shipped since 0.8.8.
-#       Deezer 160/320/500        — its CDN takes ARBITRARY sizes (probed live: 56,
-#                                   160, 250, 320, 500, 640, 1000, 1200, 1800 all
-#                                   200, all genuinely different byte counts), so
-#                                   these are chosen, not discovered.
-#
-# (2) A HANDLER MAY ONLY EVER GO DOWN, NEVER UP — so each ladder STOPS at the size
-#     the row already carries (Qobuz `_600`, Tidal 640 after _fitCover, Deezer 500).
-#     Past the top rung getRightSize returns undef and the URL is left verbatim.
-#     Without this cap the handler makes hi-dpi grid tiles WORSE: Deezer serves a
-#     600 spec from its 500 source today at 26,785 bytes, and a ladder containing
-#     640 would "satisfy" that request properly at 50,769 — a 90% regression on the
-#     exact surface this is meant to speed up. Same for Tidal at 1280. Every spec is
-#     now a strict improvement or a no-op; none is a regression.
-sub qobuzImageProxy {
-    my ($url, $spec) = @_;
-
-    my $w = eval {
-        Slim::Web::ImageProxy->getRightSize($spec, {
-            50 => 50, 100 => 100, 150 => 150, 230 => 230, 600 => 600,
-        });
-    };
-    # `_max` is unbounded and is also a valid trailing form, so match either — and it
-    # reads as an undefined current width, which _onlyDown treats as always shrinkable.
-    my ($cur) = $url =~ m{_(\d+)\.\w+$};
-    $url =~ s{_(?:\d+|max)(\.\w+)$}{_$w$1} if _onlyDown($cur, $w);
-    return $url;
-}
-
-# ONLY A SQUARE SOURCE MAY BE REWRITTEN, and that is the second half of the same rule
-# _onlyDown states: these handlers see URLs they did not author. The path carries TWO
-# dimensions and the ladder rungs are square, so a `480x320` artist photo meeting a 150
-# spec was being rewritten to `320x320` — a rendition Tidal does not serve, i.e. a 404 and
-# NO picture at all, on the TIDAL plugin's own artist and playlist views (album covers are
-# square, which is why this survived). _onlyDown cannot catch it: it compares widths, and
-# 320 < 480 reads as a perfectly good shrink.
-#
-# SCALING THE HEIGHT PROPORTIONALLY IS NOT THE FIX, for exactly the reason above: Tidal
-# serves a FIXED SET of renditions, and a computed `320x213` is no more real than
-# `320x320` (the actual rung is 320x214). Anything we cannot name from the ladder must be
-# left verbatim — the rule _fitCover has stated since 0.8.8: a cover that fails to shrink
-# costs bandwidth, a cover mangled into a 404 costs the picture.
-sub tidalImageProxy {
-    my ($url, $spec) = @_;
-
-    my ($cw, $ch) = $url =~ m{/(\d+)x(\d+)\.\w+$};
-    return $url unless defined $cw && $cw == $ch;
-
-    my $w = eval {
-        Slim::Web::ImageProxy->getRightSize($spec, {
-            320 => 320, 640 => 640,
-        });
-    };
-    $url =~ s{/\d+x\d+(\.\w+)$}{/${w}x${w}$1} if _onlyDown($cw, $w);
-    return $url;
-}
-
-# Deezer: .../cover/<md5>/500x500-000000-80-0-0.jpg — the trailing "-000000-80-0-0"
-# is background/quality/crop and is preserved untouched; only the dimensions move.
-#
-# Square-only, the same rule as tidalImageProxy. Deezer's CDN takes ARBITRARY sizes, so
-# here the failure is a distorted picture rather than a 404 — the aspect ratio of an
-# image some other plugin authored is not ours to change either way, and one rule across
-# the handlers reads better than two.
-sub deezerImageProxy {
-    my ($url, $spec) = @_;
-
-    my ($cw, $ch) = $url =~ m{/(\d+)x(\d+)-[\d-]+\.\w+$};
-    return $url unless defined $cw && $cw == $ch;
-
-    my $w = eval {
-        Slim::Web::ImageProxy->getRightSize($spec, {
-            160 => 160, 320 => 320, 500 => 500,
-        });
-    };
-    $url =~ s{/\d+x\d+(-[\d-]+\.\w+)$}{/${w}x${w}$1} if _onlyDown($cw, $w);
+    $url =~ s{/w_\d+,}{/w_$w,} if $w && $cur && $cur > $w;
     return $url;
 }
 

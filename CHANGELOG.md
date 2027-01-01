@@ -3,6 +3,17 @@
 All notable changes to **Pitchfork Reviews** are listed here.
 Versions follow `MAJOR.MINOR.PATCH`.
 
+## 1.0.18 — 2027-01-01
+
+The plugin no longer resizes other plugins' artwork.
+
+### Fixes
+
+- **Missing TIDAL artist photos.** On high-resolution screens, many TIDAL artist photos showed a placeholder
+  in other plugins while Pitchfork Reviews was installed. It was resizing TIDAL, Qobuz and Deezer pictures for
+  the whole server, and asked TIDAL for a size it does not have for every artist. It now resizes only
+  Pitchfork's own pictures.
+
 ## 1.0.17 — 2026-12-02
 
 The Best Albums of 2026 is here, and a review no longer plays a one-track single in place of the album it reviews.
